@@ -1121,41 +1121,47 @@ impl Layout {
         let n = self.desc.element_bytes as usize;
         let run = N / n;
         let bytes = m.width as usize * n;
-        // Column indices are in N-byte units, shared by all rows and slices.
-        let columns: Vec<_> = (0..bytes / N)
-            .map(|i| self.column(m, (i * run) as u32) as usize / N)
-            .collect();
-        let end = columns.len() * N;
-        let last = (end < bytes).then(|| self.column(m, (end / n) as u32) as usize);
-        // Pair short runs to keep writes to nearby tiled addresses together.
-        // Wide runs already transfer 32 bytes per visit.
-        let rows = if N < 32 { 2 } else { 1 };
-        let bd = self.block[2];
-        for slab in (0..m.depth).step_by(bd as usize) {
-            let (slice, _) = self.split(first + slab);
-            let base = u64::from(slice) * self.slice_size + m.offset;
-            let mut y = row_range.start;
-            while y < row_range.end {
-                // Tail origins and row pairs both start on even y. The low y
-                // bit gives the distance to the second row in this block.
-                let pair = rows == 2 && (y & 1) == 0 && y + 1 < row_range.end;
-                let second = pair.then(|| self.pattern[1][1] as usize);
-                let row = base + self.row(m, y, 0);
-                // Depth slices in this slab share the same physical blocks.
-                for inner in 0..bd.min(m.depth - slab) {
-                    let t = row as usize + self.pattern[2][inner as usize] as usize;
-                    let l = (slab + inner) as usize * depth_pitch + (y - y_base) as usize * row_pitch;
-                    copy.runs::<N>(&columns, t, l, row_pitch, second);
-                    if let Some(col) = last {
-                        copy.span(t + col, l + end, bytes - end);
-                        if let Some(dy) = second {
-                            copy.span(t + dy + col, l + row_pitch + end, bytes - end);
+        // LARP bc0ba8d reuses per-thread tail runs. Keep the same scratch
+        // lifetime for MacBox's row walker, including partial bands and volumes.
+        thread_local! {
+            static COLUMNS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        COLUMNS.with_borrow_mut(|columns| {
+            // Column indices are in N-byte units, shared by all rows and slices.
+            columns.clear();
+            columns.extend((0..bytes / N).map(|i| self.column(m, (i * run) as u32) as usize / N));
+            let end = columns.len() * N;
+            let last = (end < bytes).then(|| self.column(m, (end / n) as u32) as usize);
+            // Pair short runs to keep writes to nearby tiled addresses together.
+            // Wide runs already transfer 32 bytes per visit.
+            let rows = if N < 32 { 2 } else { 1 };
+            let bd = self.block[2];
+            for slab in (0..m.depth).step_by(bd as usize) {
+                let (slice, _) = self.split(first + slab);
+                let base = u64::from(slice) * self.slice_size + m.offset;
+                let mut y = row_range.start;
+                while y < row_range.end {
+                    // Tail origins and row pairs both start on even y. The low y
+                    // bit gives the distance to the second row in this block.
+                    let pair = rows == 2 && (y & 1) == 0 && y + 1 < row_range.end;
+                    let second = pair.then(|| self.pattern[1][1] as usize);
+                    let row = base + self.row(m, y, 0);
+                    // Depth slices in this slab share the same physical blocks.
+                    for inner in 0..bd.min(m.depth - slab) {
+                        let t = row as usize + self.pattern[2][inner as usize] as usize;
+                        let l = (slab + inner) as usize * depth_pitch + (y - y_base) as usize * row_pitch;
+                        copy.runs::<N>(columns, t, l, row_pitch, second);
+                        if let Some(col) = last {
+                            copy.span(t + col, l + end, bytes - end);
+                            if let Some(dy) = second {
+                                copy.span(t + dy + col, l + row_pitch + end, bytes - end);
+                            }
                         }
                     }
+                    y += if pair { 2 } else { 1 };
                 }
-                y += if pair { 2 } else { 1 };
             }
-        }
+        });
     }
 }
 
@@ -2628,4 +2634,33 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn column_scratch_handles_alternating_shapes_on_multiple_threads() {
+        std::thread::scope(|scope| {
+            for thread in 0..3 {
+                scope.spawn(move || {
+                    TEST_MICROTILES.set(Some(false));
+                    for width in [257, 7, 129, 1, 257] {
+                        for n in [1, 2, 4, 8, 16] {
+                            let l = Layout::new(&desc(width, 9, 1, n, Swizzle::SW_64KB_S)).unwrap();
+                            let tiled: Vec<u8> = (0..l.size as usize).map(|i| (i * 13 + thread) as u8).collect();
+                            let row = width as usize * n as usize + 11;
+                            let mut linear = vec![0xcc; row * 9];
+                            l.detile(&tiled, 0, 0, &mut linear, row, 0).unwrap();
+                            for y in 0..9 {
+                                for x in 0..width {
+                                    let at = l.offset(0, x, y, 0).unwrap() as usize;
+                                    let to = y as usize * row + x as usize * n as usize;
+                                    assert_eq!(&linear[to..to + n as usize], &tiled[at..at + n as usize]);
+                                }
+                                assert!(linear[y as usize * row + width as usize * n as usize..(y as usize + 1) * row].iter().all(|&b| b == 0xcc));
+                            }
+                        }
+                    }
+                    TEST_MICROTILES.set(None);
+                });
+            }
+        });
+    }
+
 }
