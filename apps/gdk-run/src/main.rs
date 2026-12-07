@@ -10,6 +10,8 @@ mod run;
 mod shader;
 #[cfg(windows)]
 mod translate;
+#[cfg(windows)]
+mod warmup;
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -96,6 +98,16 @@ enum Command {
         /// every container found, once, nothing else checked or listed.
         #[arg(long, conflicts_with_all = ["validate", "list"])]
         cache: bool,
+    },
+    /// Prepare previously encountered shaders without launching the title.
+    Precompile {
+        exe: PathBuf,
+        /// Compiler workers (default: half the logical cores, at most eight).
+        #[arg(long)]
+        jobs: Option<NonZeroUsize>,
+        /// Report progress in the terminal without a window.
+        #[arg(long)]
+        no_window: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -212,6 +224,17 @@ fn main() -> Result<()> {
                 anyhow::bail!("translate needs a Windows host for now")
             }
         }
+        Command::Precompile { exe, jobs, no_window } => {
+            #[cfg(windows)]
+            {
+                warmup::only(&exe, jobs.map(NonZeroUsize::get), !no_window)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (exe, jobs, no_window);
+                anyhow::bail!("precompile needs the Windows runtime (tools/macos/run.sh on macOS)")
+            }
+        }
         Command::Run {
             exe,
             unimplemented,
@@ -322,6 +345,15 @@ mod tests {
     use std::path::PathBuf;
 
     use super::check_policy;
+
+    #[test]
+    fn precompile_accepts_headless_workers_and_rejects_zero() {
+        use clap::Parser;
+        use super::{Cli, Command};
+        let cli = Cli::try_parse_from(["gdk-run", "precompile", "probe.exe", "--jobs", "4", "--no-window"]).unwrap();
+        assert!(matches!(cli.command, Command::Precompile { jobs: Some(n), no_window: true, .. } if n.get() == 4));
+        assert!(Cli::try_parse_from(["gdk-run", "precompile", "probe.exe", "--jobs", "0"]).is_err());
+    }
 
     #[test]
     fn run_defaults_to_series_s_and_accepts_series_x() {

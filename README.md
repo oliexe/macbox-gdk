@@ -26,6 +26,13 @@ tools/macos/run.sh run --execute /path/to/your/title/executable.exe
 
 Keep title packages, caches, and save data outside this repository (the runtime rejects paths inside the source tree). The first launch compiles shaders and populates the on-disk DXIL and Metal binary archive caches, so frame times settle once the cache is warm.
 
+Later launches show a **Compiling shaders** window before starting the title,
+preparing shader inputs encountered in earlier sessions with the current compiler
+and settings. Valid translations are reused. The first run learns inputs; unseen
+shaders, specialized variants and Metal pipelines needing runtime graphics state
+can still compile during gameplay. See [shader preparation](docs/macos.md#shader-preparation)
+for the standalone command and controls.
+
 Useful overrides (prefix the command above):
 
 ```bash

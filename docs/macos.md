@@ -44,6 +44,9 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_GPU=metal` | Use the native Metal backend (`tools/macos/run.sh` default; set `d3d12` for D3DMetal) |
 | `MACBOX_BCPACK_TABLES=<file>` | Optional override path for BCPack constant tables (defaults to bundled format tables) |
 | `MACBOX_CACHE_DIR=<dir>` | Override shader/pipeline cache directory (must be outside this repository) |
+| `MACBOX_PRECOMPILE=0` | Skip prelaunch shader preparation; continue learning inputs for later launches |
+| `MACBOX_PRECOMPILE_UI=0` | Prepare shaders with terminal progress instead of a window |
+| `MACBOX_PRECOMPILE_JOBS=<n>` | Preparation workers, 1–16; defaults to half the logical cores, at most eight |
 | `MACBOX_SKIP_PIPELINES=<hash,...>` | Leave out pipelines that use these shaders (16-digit hashes), e.g. to drop an effect that renders wrongly. A workaround, not a fix |
 | `MACBOX_DATA_DIR=<dir>` | Override persistent save-data directory (must be outside this repository) |
 | `MACBOX_FAULT_TRACKING=0\|1` | Write-watch page tracking (`tools/macos/run.sh` defaults to `1` on macOS 27+ and `0` on macOS 26.x, where Rosetta cannot resume cross-page 32-byte AVX stores) |
@@ -78,6 +81,44 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_KEYS=<spec>` | Timed key presses (`<sec>:<Key>[:<hold_sec>],...`, e.g. `16:Enter:0.4`) |
 | `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |
 | `MACBOX_DIAGNOSTICS=1` | Build `tools/macos/run.sh` with the `diagnostics` Cargo feature |
+
+## Shader preparation
+
+`run --execute` prepares previously encountered shader translations before
+executing title code. A **Compiling shaders** window shows completed inputs,
+cache hits, newly compiled shaders and unavailable inputs. Cancel or close the
+window to cancel the launch; any compiler calls already in progress finish
+before the process exits. If the window cannot be created, progress is logged
+in the terminal.
+
+Prepare the same cache without starting the title:
+
+```bash
+tools/macos/run.sh precompile /path/to/your/gdk-title/your_title.exe
+# Terminal-only preparation with four workers:
+tools/macos/run.sh precompile /path/to/your/gdk-title/your_title.exe --no-window --jobs 4
+```
+
+The runtime records standard shader inputs when it first translates or loads
+them, under `<cache>/shader-inputs/<executable-build>/`. These local files are
+game-derived data: keep them outside the repository. Inputs survive compiler
+updates; the existing translation-cache keys include the compiler and relevant
+settings, so valid entries are reused and stale ones are rebuilt. Each input
+is size-limited and checked against its content hash before preparation.
+
+An empty input cache has nothing to prepare, so the first launch starts
+normally and learns inputs. Exploring new areas can reveal more shaders.
+Specialized shader variants and Metal pipelines that need graphics state from
+the running title can still compile during gameplay; this step does not promise
+to remove every compilation stall. Unavailable inputs are counted separately
+and do not prevent launch. The existing Metal binary archive cache remains in
+use when those pipelines are created.
+
+`MACBOX_PRECOMPILE=0` skips preparation while continuing to learn inputs.
+`MACBOX_PRECOMPILE_UI=0` keeps preparation but hides the window.
+`MACBOX_PRECOMPILE_JOBS` controls worker count (1–16); the default is half the
+logical cores, capped at eight to limit compiler memory use. Removing the
+external input folder resets what has been learned for that executable.
 
 ## Controllers
 
