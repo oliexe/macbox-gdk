@@ -8,6 +8,8 @@
 //! stream directly into Metal command buffers and `CAMetalLayer`.
 
 mod bridge;
+#[cfg(any(feature = "diagnostics", test))]
+mod capture;
 pub(crate) mod format;
 pub(crate) mod memory;
 pub(crate) mod pages;

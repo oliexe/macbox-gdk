@@ -81,6 +81,14 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_UAV_SIZE_LEVEL0=0\|1` | Query mip level 0 for writable image dimensions on Metal (`tools/macos/run.sh` defaults to `1`) |
 | `MACBOX_AUDIO_FOLLOW_DEFAULT=0` | Pin CoreAudio render streams to the startup `AudioDeviceID` (`kAudioUnitSubType_HALOutput`) instead of following macOS default output changes (`kAudioUnitSubType_DefaultOutput`) |
 | `MACBOX_KEYS=<spec>` | Timed key presses (`<sec>:<Key>[:<hold_sec>],...`, e.g. `16:Enter:0.4`) |
+
+With `MACBOX_DIAGNOSTICS=1`, `MACBOX_CAPTURE=<external folder>` saves selected
+primary presentation planes as half-size PNGs. Power-of-two frame numbers and
+the comma-separated numbers in `MACBOX_CAPTURE_FRAMES` are captured. Metal
+supports resolved RGBA8 and BGRA8 planes; captures precede window composition
+and do not include a separate overlay plane. Each selected frame waits for its
+GPU copy, so exclude those frames from performance comparisons. Use a Wine path
+such as `Z:\\Volumes\\Data\\captures`, outside the source tree.
 | `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |
 | `MACBOX_DIAGNOSTICS=1` | Build `tools/macos/run.sh` with the `diagnostics` Cargo feature |
 
