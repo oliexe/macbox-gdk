@@ -260,7 +260,7 @@ pub(crate) fn present(
         flush_submits();
         note_present_on_submit(frame);
         #[cfg(feature = "diagnostics")]
-        super::capture::save(frame, texture.as_deref());
+        super::capture::save(frame, texture.as_deref(), overlay.as_deref());
         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
         m.present(frame, size, tex_h, ov_h, true);
@@ -903,7 +903,7 @@ fn workers() {
                     SubmitJob::Present { frame, size, texture, overlay } => {
                         note_present_on_submit(frame);
                         #[cfg(feature = "diagnostics")]
-                        super::capture::save(frame, texture.as_deref());
+                        super::capture::save(frame, texture.as_deref(), overlay.as_deref());
                         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
                         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
                         m.present(frame, size, tex_h, ov_h, false);

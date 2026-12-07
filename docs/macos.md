@@ -83,10 +83,10 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_KEYS=<spec>` | Timed key presses (`<sec>:<Key>[:<hold_sec>],...`, e.g. `16:Enter:0.4`) |
 
 With `MACBOX_DIAGNOSTICS=1`, `MACBOX_CAPTURE=<external folder>` saves selected
-primary presentation planes as half-size PNGs. Power-of-two frame numbers and
+presentation planes as half-size PNGs. Power-of-two frame numbers and
 the comma-separated numbers in `MACBOX_CAPTURE_FRAMES` are captured. Metal
-supports resolved RGBA8 and BGRA8 planes; captures precede window composition
-and do not include a separate overlay plane. Each selected frame waits for its
+supports resolved RGBA8 and BGRA8 planes; captures precede window composition,
+with a separate overlay saved as `frame-<n>-overlay.png`. Each selected frame waits for its
 GPU copy, so exclude those frames from performance comparisons. Use a Wine path
 such as `Z:\\Volumes\\Data\\captures`, outside the source tree.
 | `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |

@@ -1,4 +1,4 @@
-//! Diagnostic copies of the primary presentation plane, before composition.
+//! Diagnostic copies of presentation planes, before composition.
 
 use std::time::Duration;
 
@@ -40,11 +40,20 @@ fn readback(m: &Metal, texture: Handle, width: u32, height: u32) -> Result<Readb
 }
 
 #[cfg(feature = "diagnostics")]
-pub(super) fn save(frame: u64, texture: Option<&super::texture::MetalTexture>) {
+pub(super) fn save(frame: u64, texture: Option<&super::texture::MetalTexture>, overlay: Option<&super::texture::MetalTexture>) {
     if !crate::capture::wanted(frame) {
         return;
     }
-    let (Some(m), Some(texture)) = (super::metal(), texture) else { return };
+    let Some(m) = super::metal() else { return };
+    for (plane, name) in [(texture, format!("frame-{frame}")), (overlay, format!("frame-{frame}-overlay"))] {
+        if let Some(texture) = plane {
+            save_plane(m, frame, &name, texture);
+        }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn save_plane(m: &Metal, frame: u64, name: &str, texture: &super::texture::MetalTexture) {
     let bgra = match texture.format {
         70 | 71 => false, // RGBA8Unorm, RGBA8Unorm_sRGB
         80 | 81 => true, // BGRA8Unorm, BGRA8Unorm_sRGB
@@ -58,7 +67,7 @@ pub(super) fn save(frame: u64, texture: Option<&super::texture::MetalTexture>) {
         return;
     }
     match readback(m, texture.handle, texture.width, texture.height) {
-        Ok(copy) => crate::capture::save(frame, texture.width, texture.height, copy.pitch, bgra, &copy.rows),
+        Ok(copy) => crate::capture::save_as(name, texture.width, texture.height, copy.pitch, bgra, &copy.rows),
         Err(reason) => tracing::warn!(frame, reason, "Metal frame not saved"),
     }
 }
