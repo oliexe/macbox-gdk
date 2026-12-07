@@ -240,6 +240,9 @@ thread_local! {
     /// Tests: [`lower_pruned`] makes a fresh [`exchange::Kept`] for each
     /// retry, as each did before they were kept.
     pub(crate) static FRESH_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: rebuild the immutable indexes on every attempt, as before.
+    pub(crate) static FRESH_FIXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static FIXED_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tests: the retries [`lower_pruned`] made on this thread.
     pub(crate) static RETRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tests (mac, the marks census with `MARKS_CENSUS_SHOW`): indices of
@@ -260,6 +263,11 @@ pub(crate) fn lower_with(
     let mut bad = HashMap::new();
     // What every retry would work out again from the program alone.
     let kept = exchange::Kept::default();
+    #[cfg(test)]
+    let reuse = !FRESH_FIXED.get();
+    #[cfg(not(test))]
+    let reuse = true;
+    let fixed = reuse.then(|| Fixed::new(parts));
     loop {
         // Tests: a fresh one for each retry, as before it was kept.
         #[cfg(test)]
@@ -268,7 +276,9 @@ pub(crate) fn lower_with(
         let kept = fresh.as_ref().unwrap_or(&kept);
         #[cfg(not(test))]
         let kept = &kept;
-        match Lower::new(parts, &bad, keep, kept, lockstep).run() {
+        let fresh_fixed = (!reuse).then(|| Fixed::new(parts));
+        let fixed = fixed.as_ref().or(fresh_fixed.as_ref()).expect("fixed indexes");
+        match Lower::new(parts, fixed, &bad, keep, kept, lockstep).run() {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 #[cfg(test)]
@@ -281,6 +291,67 @@ pub(crate) fn lower_with(
                 }
             }
             Err(Stop::Fail(e)) => return Err(e),
+        }
+    }
+}
+
+// Retry-invariant indexes, following larpcity/larp dc8fb7b (GPL-3.0-or-later).
+// Borrowed by each attempt: a rejected phi does not change the source program.
+struct Fixed<'a> {
+    phi_at: Map<Value, (usize, usize)>,
+    params: Map<Value, (usize, u32)>,
+    descriptors: Map<(Site, bool), &'a Source>,
+    scalar: Map<Site, Address>,
+    exports: Map<Site, &'a Export>,
+    interps: Map<Site, &'a Interp>,
+    waterfall_compares: Set<Site>,
+    waterfall_reads: Set<Value>,
+    waterfall_loads: Set<Site>,
+    def_block: Map<Value, usize>,
+    round16: Vec<Option<u8>>,
+    half_outputs: HashMap<u8, bool>,
+}
+
+impl<'a> Fixed<'a> {
+    fn new(x: &'a Parts<'a>) -> Self {
+        #[cfg(test)]
+        FIXED_BUILDS.set(FIXED_BUILDS.get() + 1);
+        let p = x.p;
+        let mut phi_at = Map::default();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (i, phi) in block.phis.iter().enumerate() {
+                phi_at.insert(phi.value, (b, i));
+            }
+        }
+        Self {
+            phi_at,
+            params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
+            descriptors: x
+                .res
+                .descriptors
+                .iter()
+                .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
+                .collect(),
+            scalar: x.res.scalar.iter().copied().collect(),
+            exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
+            interps: x.io.interps.iter().map(|(s, i)| (*s, i)).collect(),
+            waterfall_compares: x.res.waterfall.compares.iter().copied().collect(),
+            waterfall_reads: x.res.waterfall.reads.iter().copied().collect(),
+            waterfall_loads: x.res.waterfall.loads.iter().copied().collect(),
+            def_block: p
+                .blocks
+                .iter()
+                .enumerate()
+                .flat_map(|(b, block)| {
+                    block
+                        .insts
+                        .iter()
+                        .flat_map(move |i| i.writes.iter().map(move |w| (w.1, b)))
+                        .chain(block.phis.iter().map(move |phi| (phi.value, b)))
+                })
+                .collect(),
+            round16: round16(p),
+            half_outputs: half_outputs(&x.native.io),
         }
     }
 }
@@ -386,14 +457,14 @@ struct Lower<'a> {
     bools: Map<(usize, Bool), V>,
     lane_bits: Map<Value, V>,
     /// IR phi location by value.
-    phi_at: Map<Value, (usize, usize)>,
+    phi_at: &'a Map<Value, (usize, usize)>,
     mask_phis: Map<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
     /// Phis that code reads. Left a std set: [`Lower::live_edges`] starts
     /// its walk in this set's iteration order, and few phis are read.
     read_phis: HashSet<Value>,
-    params: Map<Value, (usize, u32)>,
+    params: &'a Map<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
     /// Mac (prep115, with `Mac::host_read_marks`): the read marks written
@@ -407,15 +478,15 @@ struct Lower<'a> {
     /// Each raw root SRV's farthest read, or unknown if it has a dynamic offset.
     root_srv_reads: BTreeMap<u8, Option<u32>>,
     samplers: Vec<[u32; 4]>,
-    descriptors: Map<(Site, bool), &'a Source>,
-    scalar: Map<Site, Address>,
-    exports: Map<Site, &'a Export>,
-    interps: Map<Site, &'a Interp>,
+    descriptors: &'a Map<(Site, bool), &'a Source>,
+    scalar: &'a Map<Site, Address>,
+    exports: &'a Map<Site, &'a Export>,
+    interps: &'a Map<Site, &'a Interp>,
     /// The lists of `x.res.waterfall` as sets: they are tested for every
     /// VALU instruction, and a bindless shader has hundreds of compares.
-    waterfall_compares: Set<Site>,
-    waterfall_reads: Set<Value>,
-    waterfall_loads: Set<Site>,
+    waterfall_compares: &'a Set<Site>,
+    waterfall_reads: &'a Set<Value>,
+    waterfall_loads: &'a Set<Site>,
     handles: Map<HandleKey, V>,
     /// Handles made in the entry block for descriptors at addresses the
     /// root parameters alone give (table and heap loads with no other
@@ -489,7 +560,7 @@ struct Lower<'a> {
     split_barriers: Set<(usize, usize)>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword ([`packed_half`]).
-    half_outputs: HashMap<u8, bool>,
+    half_outputs: &'a HashMap<u8, bool>,
     /// How lane masks become data.
     mask_data: MaskData,
     /// The instruction being lowered may read lane masks as data.
@@ -506,7 +577,7 @@ struct Lower<'a> {
     /// with another) would otherwise recurse until the stack overflows.
     balloting: Set<Value>,
     /// Block writing each value.
-    def_block: Map<Value, usize>,
+    def_block: &'a Map<Value, usize>,
     /// IR block being lowered.
     cur_ir: usize,
     /// Whole-wave sections by block and start index.
@@ -527,7 +598,7 @@ struct Lower<'a> {
     abort: Option<usize>,
     /// The 16/64-bit round mode (MODE bits 3:2) each block starts with, and
     /// the one in force at the instruction being lowered (see [`round16`]).
-    round16: Vec<Option<u8>>,
+    round16: &'a Vec<Option<u8>>,
     mode16: Option<u8>,
 }
 
@@ -814,18 +885,13 @@ fn code_table_start(p: &crate::ir::Program, addresses: &[&crate::resource::Addre
 impl<'a> Lower<'a> {
     fn new(
         x: &'a Parts<'a>,
+        fixed: &'a Fixed<'a>,
         bad: &'a HashMap<Value, Why>,
         keep: Option<&'a KeptOutputs>,
         kept: &'a exchange::Kept,
         lockstep: Option<&'a super::lockstep::Plan>,
     ) -> Self {
         let p = x.p;
-        let mut phi_at = Map::default();
-        for (b, block) in p.blocks.iter().enumerate() {
-            for (i, phi) in block.phis.iter().enumerate() {
-                phi_at.insert(phi.value, (b, i));
-            }
-        }
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
@@ -1068,30 +1134,25 @@ impl<'a> Lower<'a> {
             cur: 0,
             bools: Map::default(),
             lane_bits: Map::default(),
-            phi_at,
+            phi_at: &fixed.phi_at,
             mask_phis: Map::default(),
             pending_masks: Vec::new(),
             data_phis: Vec::new(),
             read_phis: HashSet::new(),
-            params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
+            params: &fixed.params,
             user_data: None,
             read_marked: Vec::new(),
             user_reads: BTreeMap::new(),
             root_views: Map::default(),
             root_srv_reads: BTreeMap::new(),
             samplers: Vec::new(),
-            descriptors: x
-                .res
-                .descriptors
-                .iter()
-                .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
-                .collect(),
-            scalar: x.res.scalar.iter().copied().collect(),
-            exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
-            interps: x.io.interps.iter().map(|(s, i)| (*s, i)).collect(),
-            waterfall_compares: x.res.waterfall.compares.iter().copied().collect(),
-            waterfall_reads: x.res.waterfall.reads.iter().copied().collect(),
-            waterfall_loads: x.res.waterfall.loads.iter().copied().collect(),
+            descriptors: &fixed.descriptors,
+            scalar: &fixed.scalar,
+            exports: &fixed.exports,
+            interps: &fixed.interps,
+            waterfall_compares: &fixed.waterfall_compares,
+            waterfall_reads: &fixed.waterfall_reads,
+            waterfall_loads: &fixed.waterfall_loads,
             handles: Map::default(),
             entry_handles: Map::default(),
             join_handles: Map::default(),
@@ -1124,7 +1185,7 @@ impl<'a> Lower<'a> {
             flat: None,
             no_barrier,
             split_barriers,
-            half_outputs: half_outputs(&x.native.io),
+            half_outputs: &fixed.half_outputs,
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
                 HwStage::Ps | HwStage::Vs => MaskData::Host,
@@ -1134,18 +1195,7 @@ impl<'a> Lower<'a> {
             ballots: Map::default(),
             half_ballots: Map::default(),
             balloting: Set::default(),
-            def_block: p
-                .blocks
-                .iter()
-                .enumerate()
-                .flat_map(|(b, block)| {
-                    block
-                        .insts
-                        .iter()
-                        .flat_map(move |i| i.writes.iter().map(move |w| (w.1, b)))
-                        .chain(block.phis.iter().map(move |phi| (phi.value, b)))
-                })
-                .collect(),
+            def_block: &fixed.def_block,
             cur_ir: 0,
             sections: HashMap::new(),
             section_out: Set::default(),
@@ -1154,7 +1204,7 @@ impl<'a> Lower<'a> {
             pages: Default::default(),
             counters: HashMap::new(),
             abort: None,
-            round16: round16(p),
+            round16: &fixed.round16,
             mode16: Some(0),
         }
     }

@@ -377,6 +377,53 @@ fn kept_exchange_analyses_lower_as_fresh_ones() {
     }
 }
 
+/// Reusing the IR indexes preserves exact DXIL through a real failed-phi retry,
+/// including the Mac-specific whole-wave and lane-exchange paths.
+#[test]
+fn kept_lowering_indexes_match_fresh_retries() {
+    let words = with_a_retry();
+    for mac in [walking(), Mac { whole_wave: true, ..walking() }] {
+        let run = |fresh| {
+            lower::FRESH_FIXED.set(fresh);
+            lower::FIXED_BUILDS.set(0);
+            lower::RETRIES.set(0);
+            let output = halves(&words, false, mac);
+            lower::FRESH_FIXED.set(false);
+            (output.unwrap(), lower::RETRIES.get(), lower::FIXED_BUILDS.get())
+        };
+        let (kept, retries, builds) = run(false);
+        let (fresh, fresh_retries, fresh_builds) = run(true);
+        assert!(retries > 0);
+        assert!(builds > 0);
+        assert_eq!(fresh_builds, builds + retries);
+        assert_eq!(retries, fresh_retries);
+        assert_eq!(kept.dxil, fresh.dxil);
+        assert_eq!(kept.host_reads, fresh.host_reads);
+        assert_eq!(kept.wave_size, fresh.wave_size);
+    }
+}
+
+#[test]
+#[ignore = "synthetic retry timing; run in release mode with --nocapture"]
+fn lowering_indexes_benchmark() {
+    use std::{hint::black_box, time::Instant};
+    let words = with_a_retry();
+    let mut times = [Vec::new(), Vec::new()];
+    for repeat in 0..8 {
+        for fresh in if repeat % 2 == 0 { [true, false] } else { [false, true] } {
+            lower::FRESH_FIXED.set(fresh);
+            let start = Instant::now();
+            for _ in 0..250 { black_box(halves(&words, false, walking()).unwrap()); }
+            times[usize::from(fresh)].push(start.elapsed().as_secs_f64() * 1e6 / 250.0);
+        }
+    }
+    lower::FRESH_FIXED.set(false);
+    for (name, samples) in ["reused", "rebuilt"].into_iter().zip(&mut times) {
+        samples.sort_by(f64::total_cmp);
+        println!("{name}: {:.3} us/program median", (samples[3] + samples[4]) / 2.0);
+    }
+}
+
 /// The walk without the exchange changes nothing: there is nothing to walk
 /// to.
 #[test]
