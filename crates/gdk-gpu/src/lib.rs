@@ -91,6 +91,8 @@ pub mod list;
 mod list_bench;
 #[cfg(windows)]
 mod memory;
+#[cfg(any(windows, test))]
+mod memory_pressure;
 #[cfg(windows)]
 pub(crate) mod metal;
 pub mod object;

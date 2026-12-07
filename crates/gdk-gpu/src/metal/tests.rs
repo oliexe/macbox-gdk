@@ -20,6 +20,33 @@ fn bridge(test: &str) -> Option<&'static Metal> {
     m
 }
 
+#[test]
+fn trimming_empty_heaps_preserves_live_buffer_contents() {
+    let Some(m) = bridge("trimming_empty_heaps_preserves_live_buffer_contents") else { return };
+    let before = m.memory_stats(true);
+    assert_eq!(before.ok, 1);
+    // More than one shared heap, even if an existing heap has free slots.
+    let buffers: Vec<_> = (0..9).map(|_| m.new_buffer_unzeroed(32 << 20).expect("buffer")).collect();
+    let during = m.memory_stats(true);
+    assert!(during.buffer_used >= before.buffer_used + (288 << 20), "{during:?}");
+    assert!(during.buffer_capacity > before.buffer_capacity, "{before:?} -> {during:?}");
+    let b = &buffers[0];
+    let mut stream = Stream::default();
+    stream.fill(b.handle, 0, 4096, 0x5a);
+    let serial = m.submit(&mut stream).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    // SAFETY: live CPU-visible buffer, with the GPU fill completed.
+    let bytes = unsafe { std::slice::from_raw_parts(b.cpu as *const u8, 4096) };
+    assert!(bytes.iter().all(|&b| b == 0x5a));
+    for b in buffers {
+        m.release(b.handle);
+    }
+    let after = m.memory_stats(true);
+    assert_eq!(after.buffer_used, before.buffer_used, "{before:?} -> {after:?}");
+    assert!(after.buffer_capacity < during.buffer_capacity, "{during:?} -> {after:?}");
+    assert_eq!(m.errors(), 0);
+}
+
 /// Committed memory of our own, 64 KiB aligned as title memory is.
 struct Memory {
     at: *mut u8,

@@ -70,7 +70,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 18
+#define ABI 19
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -5947,6 +5947,50 @@ static NTSTATUS archive_stats(void *p)
     return 0;
 }
 
+// 18: native memory accounting, independent of the expensive GPU timing mode.
+// Only completely empty heaps may be trimmed; live resources and command
+// buffers keep their heaps in use until their normal lifetime ends.
+struct memory_stats_args {
+    u64 trim_empty, ok, device, resident;
+    u64 texture_capacity, texture_used, target_capacity, target_used;
+    u64 buffer_capacity, buffer_used;
+};
+static void heap_pool_sizes(NSMutableArray<id<MTLHeap>> *pool, u64 *capacity, u64 *used)
+{
+    *capacity = *used = 0;
+    for (id<MTLHeap> h in pool) {
+        *capacity += (u64)h.allocatedSize;
+        *used += (u64)h.usedSize;
+    }
+}
+
+static NTSTATUS memory_stats(void *p)
+{
+    struct memory_stats_args *a = p;
+    if (!device) return 0;
+    @autoreleasepool {
+        os_unfair_lock_lock(&tex_heap_lock);
+        if (a->trim_empty) {
+            prune_heap_pool_locked(tex_heaps, 0, &res_th_cnt, &res_th_bytes);
+            prune_heap_pool_locked(rt_heaps, 0, &res_rh_cnt, &res_rh_bytes);
+        }
+        heap_pool_sizes(tex_heaps, &a->texture_capacity, &a->texture_used);
+        heap_pool_sizes(rt_heaps, &a->target_capacity, &a->target_used);
+        os_unfair_lock_unlock(&tex_heap_lock);
+        os_unfair_lock_lock(&buf_heap_lock);
+        if (a->trim_empty)
+            prune_heap_pool_locked(buf_heaps, 0, &res_bh_cnt, &res_bh_bytes);
+        heap_pool_sizes(buf_heaps, &a->buffer_capacity, &a->buffer_used);
+        os_unfair_lock_unlock(&buf_heap_lock);
+        os_unfair_lock_lock(&residency_lock);
+        a->resident = (u64)residency.allocatedSize;
+        os_unfair_lock_unlock(&residency_lock);
+        a->device = (u64)device.currentAllocatedSize;
+        a->ok = 1;
+    }
+    return 0;
+}
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init,
     nop,
@@ -5966,6 +6010,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     make_buffer_view,
     make_buffer,
     archive_stats,
+    memory_stats,
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null

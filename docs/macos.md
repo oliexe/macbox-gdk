@@ -66,6 +66,8 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_METAL_STATS=1\|2\|3` | Hardware Metal profiler (`1`: counters, `2`: GPU pass timings, `3`: per-pipeline compute timing) |
 | `MACBOX_METAL_FPS_OVERLAY=0` | Disable the Metal present FPS HUD overlay |
 | `MACBOX_METAL_CACHE=<dir>` | Override sharded `MTLBinaryArchive` cache directory |
+| `MACBOX_METAL_MEMORY_PRESSURE=0` | Disable automatic reclamation of idle Metal caches under macOS memory pressure |
+| `MACBOX_METAL_MEMORY_STATS=1` | Log native heap capacity, used bytes and texture cache estimates every five seconds, including when memory is plentiful |
 | `MACBOX_METAL_NO_CACHE=1` | Disable `MTLBinaryArchive` persistence |
 | `MACBOX_METAL_SERIAL_COMPUTE=pipeline\|1\|0` | Compute encoder sync mode (default `pipeline`: concurrent within same pipeline, barrier on pipeline switch; `1`: strict serial; `0`: concurrent) |
 | `MACBOX_METAL_PER_CB_RESIDENCY=0` | Attach `MTLResidencySet` to `MTLCommandQueue` instead of per command buffer via `useResidencySet:` (default per-CB) |
@@ -81,6 +83,26 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_KEYS=<spec>` | Timed key presses (`<sec>:<Key>[:<hold_sec>],...`, e.g. `16:Enter:0.4`) |
 | `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |
 | `MACBOX_DIAGNOSTICS=1` | Build `tools/macos/run.sh` with the `diagnostics` Cargo feature |
+
+## Memory pressure
+
+Native Metal checks macOS's available-memory count once a second. Below 15%
+available it reduces idle texture retention to 128 MiB and free upload staging
+to 34 MiB. Below 8% it drains eligible idle textures and free staging. Cleanup
+remains active until memory recovers past separate thresholds, avoiding repeated
+cache refills around the low-memory mark. Texture retirement is bounded per pass;
+live descriptors, recently used textures, GPU-written contents and in-flight
+uploads retain their normal lifetimes. Empty native heaps are then released.
+
+The `metal memory pressure` log appears on pressure changes and every five
+seconds while memory is low. `MACBOX_METAL_MEMORY_STATS=1` also enables it when
+memory is plentiful. It reports native heap capacity separately from resources
+using that capacity ([Metal heap size information](https://developer.apple.com/documentation/metal/mtlheap/usedsize)),
+alongside estimated texture-cache bytes and system compressor/swap usage.
+These are different views of memory and must not be added together. Active
+resources can still exceed available RAM; cleanup does not impose a hard
+process-memory limit. `MACBOX_METAL_MEMORY_PRESSURE=0` disables reclamation for
+comparisons while allowing memory statistics to remain enabled.
 
 ## Shader preparation
 

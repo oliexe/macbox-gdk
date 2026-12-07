@@ -236,6 +236,7 @@ mod imp {
         /// macOS's count, in bytes.
         #[derive(Clone, Copy, Debug)]
         pub(crate) struct Memory {
+            pub(crate) total: u64,
             /// `kern.memorystatus_level` (a whole percent) of `hw.memsize`.
             pub(crate) available: u64,
             /// `vm.compressor_bytes_used`.
@@ -280,6 +281,7 @@ mod imp {
                 .as_ref()?;
             let level = value::<u32>(&mibs.level)?.min(100) as u64;
             Some(Memory {
+                total: mibs.total,
                 available: mibs.total / 100 * level,
                 compressor: mibs.compressor.as_deref().and_then(value::<u64>),
                 swap: value::<[u64; 4]>(&[CTL_VM, VM_SWAPUSAGE]).map(|s| s[2]),

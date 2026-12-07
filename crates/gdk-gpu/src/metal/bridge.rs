@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 18;
+pub(crate) const ABI: u64 = 19;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -45,6 +45,24 @@ pub(crate) enum Call {
     NewBuffer = 16,
     #[cfg(all(test, macbox_dxc_metal))]
     ArchiveStats = 17,
+    MemoryStats = 18,
+}
+
+/// Native allocation counters; optionally releases completely empty pooled heaps.
+/// Heap capacity and used bytes are separate because free slots still cost RAM.
+#[repr(C)]
+#[derive(Default, Debug)]
+pub(crate) struct MemoryStatsArgs {
+    pub(crate) trim_empty: u64,
+    pub(crate) ok: u64,
+    pub(crate) device: u64,
+    pub(crate) resident: u64,
+    pub(crate) texture_capacity: u64,
+    pub(crate) texture_used: u64,
+    pub(crate) target_capacity: u64,
+    pub(crate) target_used: u64,
+    pub(crate) buffer_capacity: u64,
+    pub(crate) buffer_used: u64,
 }
 
 /// A shared, untracked Metal buffer (`make_buffer`).

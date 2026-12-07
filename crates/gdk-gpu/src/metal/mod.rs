@@ -11,6 +11,7 @@ mod bridge;
 pub(crate) mod format;
 pub(crate) mod memory;
 pub(crate) mod pages;
+mod pressure;
 pub(crate) mod queue;
 pub(crate) mod stream;
 pub(crate) mod texture;
@@ -199,6 +200,14 @@ pub(crate) struct Object {
 }
 
 impl Metal {
+    /// Samples native allocations, optionally returning empty heap capacity to Metal.
+    pub(crate) fn memory_stats(&self, trim_empty: bool) -> bridge::MemoryStatsArgs {
+        let mut a = bridge::MemoryStatsArgs { trim_empty: u64::from(trim_empty), ..Default::default() };
+        // SAFETY: the entry's plain output struct, with its one input flag set.
+        unsafe { self.bridge.call(Call::MemoryStats, &mut a) };
+        a
+    }
+
     /// Wraps `len` bytes of our memory at `va` (both page-aligned) as a Metal
     /// buffer, with no copy; resident until released.
     pub(crate) fn wrap(&self, va: *const u8, len: usize) -> Option<Wrapped> {
