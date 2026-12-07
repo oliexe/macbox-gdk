@@ -301,6 +301,7 @@ struct Fixed<'a> {
     phi_at: Map<Value, (usize, usize)>,
     params: Map<Value, (usize, u32)>,
     descriptors: Map<(Site, bool), &'a Source>,
+    loaded_resources: std::cell::OnceCell<Map<Site, (Site, u8)>>,
     scalar: Map<Site, Address>,
     exports: Map<Site, &'a Export>,
     interps: Map<Site, &'a Interp>,
@@ -332,6 +333,7 @@ impl<'a> Fixed<'a> {
                 .iter()
                 .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
                 .collect(),
+            loaded_resources: std::cell::OnceCell::new(),
             scalar: x.res.scalar.iter().copied().collect(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             interps: x.io.interps.iter().map(|(s, i)| (*s, i)).collect(),
@@ -354,6 +356,21 @@ impl<'a> Fixed<'a> {
             half_outputs: half_outputs(&x.native.io),
         }
     }
+}
+
+/// First resource use of each scalar load, in the same descriptor/leaf order
+/// as descriptor_data's former scan. Samplers and vector loads cannot supply it.
+/// Adapted from LARP dc8fb7b's Readers::loaded_uses; built only on first use.
+fn loaded_resource_uses(res: &Resources) -> Map<Site, (Site, u8)> {
+    let mut uses = Map::default();
+    for d in res.descriptors.iter().filter(|d| d.role == Role::Resource) {
+        for leaf in d.source.leaves() {
+            if let Source::Loaded { load, first } = *leaf {
+                uses.entry(load).or_insert((d.site, first));
+            }
+        }
+    }
+    uses
 }
 
 const TWO_PI: f32 = std::f32::consts::TAU;
@@ -479,6 +496,7 @@ struct Lower<'a> {
     root_srv_reads: BTreeMap<u8, Option<u32>>,
     samplers: Vec<[u32; 4]>,
     descriptors: &'a Map<(Site, bool), &'a Source>,
+    loaded_resources: &'a std::cell::OnceCell<Map<Site, (Site, u8)>>,
     scalar: &'a Map<Site, Address>,
     exports: &'a Map<Site, &'a Export>,
     interps: &'a Map<Site, &'a Interp>,
@@ -1147,6 +1165,7 @@ impl<'a> Lower<'a> {
             root_srv_reads: BTreeMap::new(),
             samplers: Vec::new(),
             descriptors: &fixed.descriptors,
+            loaded_resources: &fixed.loaded_resources,
             scalar: &fixed.scalar,
             exports: &fixed.exports,
             interps: &fixed.interps,
@@ -5201,19 +5220,8 @@ impl<'a> Lower<'a> {
         // read only as data takes it from a load of the same descriptor that
         // the program uses (the compiler loads a descriptor again rather than
         // keep it, and queries sizes in loops of their own).
-        let use_of = |site: Site| {
-            self.x
-                .res
-                .descriptors
-                .iter()
-                .filter(|d| d.role == Role::Resource)
-                .find_map(|d| {
-                    d.source.leaves().into_iter().find_map(|l| match *l {
-                        Source::Loaded { load, first } if load == site => Some((d.site, first)),
-                        _ => None,
-                    })
-                })
-        };
+        let uses = self.loaded_resources.get_or_init(|| loaded_resource_uses(self.x.res));
+        let use_of = |site: Site| uses.get(&site).copied();
         // The VGPR a waterfall loop reads the first lane of.
         let lane_source = |v: Value| {
             let i = self.def_inst(v)?;
@@ -11715,3 +11723,80 @@ impl<'a> Lower<'a> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod descriptor_index_tests {
+    use super::*;
+    use crate::resource::Descriptor;
+
+    fn resources(count: usize) -> Resources {
+        let mut res = Resources::default();
+        for i in 0..count {
+            res.descriptors.push(Descriptor {
+                site: (i / 8, i % 8),
+                role: if i % 5 == 0 { Role::Sampler } else { Role::Resource },
+                source: Source::Phi { block: 1, args: vec![
+                    Source::LanePhi { block: 2, args: vec![None, Some(Source::Loaded { load: (0, i % 13), first: 4 })] },
+                    Source::Select { scc: Value(7), args: vec![
+                        Source::Loaded { load: (0, i), first: 0 },
+                        Source::Fetched { load: (0, i + 1), first: 8 },
+                        Source::Constant(vec![0; 4]),
+                    ] },
+                ] },
+            });
+        }
+        res
+    }
+
+    fn scan(res: &Resources, site: Site) -> Option<(Site, u8)> {
+        res.descriptors.iter().filter(|d| d.role == Role::Resource).find_map(|d| {
+            d.source.leaves().into_iter().find_map(|leaf| match *leaf {
+                Source::Loaded { load, first } if load == site => Some((d.site, first)),
+                _ => None,
+            })
+        })
+    }
+
+    #[test]
+    fn index_keeps_the_first_scalar_resource_leaf() {
+        for count in [0, 1, 2, 17, 256] {
+            let res = resources(count);
+            let index = loaded_resource_uses(&res);
+            for i in 0..count + 2 {
+                assert_eq!(index.get(&(0, i)).copied(), scan(&res, (0, i)));
+                assert_eq!(index.get(&(1, i)).copied(), None);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "synthetic descriptor lookup timing; release mode with --nocapture"]
+    fn descriptor_lookup_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        for count in [2, 64, 512] {
+            let res = resources(count);
+            let mut times = [Vec::new(), Vec::new()];
+            for repeat in 0..8 {
+                for indexed in if repeat % 2 == 0 { [false, true] } else { [true, false] } {
+                    let start = Instant::now();
+                    let mut checksum = 0;
+                    for _ in 0..16 {
+                        let index = indexed.then(|| loaded_resource_uses(black_box(&res)));
+                        for _ in 0..4 {
+                            for i in 0..count {
+                                let got = if let Some(index) = &index { index.get(&(0, i)).copied() } else { scan(black_box(&res), (0, i)) };
+                                checksum += black_box(got).map_or(0, |(site, first)| site.0 + usize::from(first));
+                            }
+                        }
+                    }
+                    black_box(checksum);
+                    times[usize::from(indexed)].push(start.elapsed().as_secs_f64() * 1e6 / 16.0);
+                }
+            }
+            for (name, samples) in ["scan", "index"].into_iter().zip(&mut times) {
+                samples.sort_by(f64::total_cmp);
+                println!("{count} descriptors {name}: {:.3} us/program median", (samples[3] + samples[4]) / 2.0);
+            }
+        }
+    }
+}
