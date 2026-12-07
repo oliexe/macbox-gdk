@@ -48,6 +48,39 @@ fn trimming_empty_heaps_preserves_live_buffer_contents() {
 }
 
 #[test]
+fn shared_buffer_survivors_bound_retained_heap_backing() {
+    let Some(m) = bridge("shared_buffer_survivors_bound_retained_heap_backing") else { return };
+    let before = m.memory_stats(true);
+    let mut buffers: Vec<_> = (0..9).map(|_| m.new_buffer_unzeroed(32 << 20).expect("buffer")).collect();
+    for b in &buffers {
+        assert_eq!(b.cpu & 0x3fff, 0, "physical sections require page-aligned backing");
+    }
+    let live = buffers.pop().unwrap();
+    let small = m.new_buffer_unzeroed(64 << 10).expect("descriptor chunk");
+    let during = m.memory_stats(true);
+    let mut stream = Stream::default();
+    stream.fill(live.handle, 0, 4096, 0x5a);
+    stream.fill(small.handle, 0, 4096, 0x6b);
+    let serial = m.submit(&mut stream).expect("submit fills");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    for b in buffers {
+        m.release(b.handle);
+    }
+    let after = m.memory_stats(true);
+    for (b, value) in [(&live, 0x5a), (&small, 0x6b)] {
+        // SAFETY: the live shared allocations' GPU fills have completed.
+        let bytes = unsafe { std::slice::from_raw_parts(b.cpu as *const u8, 4096) };
+        assert!(bytes.iter().all(|&b| b == value));
+    }
+    m.release(live.handle);
+    m.release(small.handle);
+    assert_eq!(m.memory_stats(true).buffer_used, before.buffer_used);
+    assert!(after.buffer_capacity <= before.buffer_capacity + (72 << 20), "survivors pinned oversized heaps: {before:?} -> {after:?}");
+    assert!(after.buffer_capacity < during.buffer_capacity, "empty heaps must retire: {during:?} -> {after:?}");
+    assert_eq!(m.errors(), 0);
+}
+
+#[test]
 fn small_texture_survivors_do_not_pin_large_texture_heaps() {
     let Some(m) = bridge("small_texture_survivors_do_not_pin_large_texture_heaps") else { return };
     let before = m.memory_stats(true);

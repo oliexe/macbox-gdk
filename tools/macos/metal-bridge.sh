@@ -5603,6 +5603,7 @@ static NSMutableArray<id<MTLHeap>> *tex_heaps[TEX_HEAP_CLASSES];
 static NSMutableArray<id<MTLHeap>> *small_tex_heaps;
 static NSMutableArray<id<MTLHeap>> *rt_heaps;
 static NSMutableArray<id<MTLHeap>> *buf_heaps;
+static NSMutableArray<id<MTLHeap>> *small_buf_heaps;
 static os_unfair_lock tex_heap_lock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock buf_heap_lock = OS_UNFAIR_LOCK_INIT;
 static const NSUInteger TEX_HEAP_BYTES = 8ull << 20;
@@ -5640,6 +5641,7 @@ static void prune_empty_tex_heaps(void)
     os_unfair_lock_unlock(&tex_heap_lock);
     os_unfair_lock_lock(&buf_heap_lock);
     prune_heap_pool_locked(buf_heaps, 1, &res_bh_cnt, &res_bh_bytes);
+    prune_heap_pool_locked(small_buf_heaps, 1, &res_bh_cnt, &res_bh_bytes);
     os_unfair_lock_unlock(&buf_heap_lock);
 }
 
@@ -5867,10 +5869,11 @@ static NTSTATUS make_buffer_view(void *p)
     return 0;
 }
 
-// Shared buffer heap pool for PhysicalHeap sections <= 32 MiB (64 KiB aligned),
-// keeping the residency set small even when the title allocates many small
-// physical-page sections.
-static const NSUInteger BUF_HEAP_BYTES = 256ull << 20;
+// Shared buffer heaps for physical sections and uploads up to 32 MiB.
+// Small descriptor chunks have their own pool so they cannot pin bulk heaps.
+static const NSUInteger BUF_HEAP_BYTES = 64ull << 20;
+static const NSUInteger SMALL_BUF_HEAP_BYTES = 8ull << 20;
+static const NSUInteger SMALL_BUF_MAX_ALLOC = 256ull << 10;
 static const NSUInteger BUF_HEAP_MAX_ALLOC = 32ull << 20;
 
 // 16: allocates a shared, untracked Metal buffer of `len` bytes (zeroed unless
@@ -5885,16 +5888,20 @@ static NTSTATUS make_buffer(void *p)
         MTLResourceOptions opts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
         id<MTLBuffer> b = nil;
         int pooled = 0;
-        // Suballocate 64 KiB-multiple sections up to 32 MiB from 256 MiB shared
-        // heaps; verify 16 KiB page alignment required by mach_vm_remap.
+        // Keep small descriptor chunks separate from bulk uploads/sections.
+        // Verify 16 KiB page alignment required by mach_vm_remap.
         if (a->len <= BUF_HEAP_MAX_ALLOC && (a->len & 0xffffull) == 0) {
             MTLSizeAndAlign sa = [device heapBufferSizeAndAlignWithLength:a->len options:opts];
-            if (sa.size > 0 && sa.size <= BUF_HEAP_BYTES) {
+            int is_small = sa.size <= SMALL_BUF_MAX_ALLOC;
+            NSUInteger heap_bytes = is_small ? SMALL_BUF_HEAP_BYTES : BUF_HEAP_BYTES;
+            if (sa.size > 0 && sa.size <= heap_bytes) {
                 os_unfair_lock_lock(&buf_heap_lock);
                 if (!buf_heaps) buf_heaps = [NSMutableArray new];
-                NSUInteger count = buf_heaps.count;
+                if (!small_buf_heaps) small_buf_heaps = [NSMutableArray new];
+                NSMutableArray<id<MTLHeap>> *pool = is_small ? small_buf_heaps : buf_heaps;
+                NSUInteger count = pool.count;
                 for (NSUInteger k = 0; k < count; k++) {
-                    id<MTLHeap> h = buf_heaps[k];
+                    id<MTLHeap> h = pool[k];
                     if ([h maxAvailableSizeWithAlignment:sa.align] >= sa.size) {
                         id<MTLBuffer> cand = [h newBufferWithLength:a->len options:opts];
                         if (cand && ((uintptr_t)cand.contents & 0x3fffull) == 0) {
@@ -5905,19 +5912,19 @@ static NTSTATUS make_buffer(void *p)
                     }
                 }
                 if (!b) {
-                    prune_heap_pool_locked(buf_heaps, 1, &res_bh_cnt, &res_bh_bytes);
+                    prune_heap_pool_locked(pool, 1, &res_bh_cnt, &res_bh_bytes);
                     MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
                     hd.type = MTLHeapTypeAutomatic;
                     hd.storageMode = MTLStorageModeShared;
                     hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
                     hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-                    hd.size = BUF_HEAP_BYTES;
+                    hd.size = heap_bytes;
                     id<MTLHeap> h = [device newHeapWithDescriptor:hd];
                     if (h) {
                         make_resident(h);
                         atomic_fetch_add(&res_bh_cnt, 1);
                         atomic_fetch_add(&res_bh_bytes, (u64)h.allocatedSize);
-                        [buf_heaps addObject:h];
+                        [pool addObject:h];
                         id<MTLBuffer> cand = [h newBufferWithLength:a->len options:opts];
                         if (cand && ((uintptr_t)cand.contents & 0x3fffull) == 0) {
                             b = cand;
@@ -6012,9 +6019,15 @@ static NTSTATUS memory_stats(void *p)
         heap_pool_sizes(rt_heaps, &a->target_capacity, &a->target_used);
         os_unfair_lock_unlock(&tex_heap_lock);
         os_unfair_lock_lock(&buf_heap_lock);
-        if (a->trim_empty)
+        if (a->trim_empty) {
             prune_heap_pool_locked(buf_heaps, 0, &res_bh_cnt, &res_bh_bytes);
+            prune_heap_pool_locked(small_buf_heaps, 0, &res_bh_cnt, &res_bh_bytes);
+        }
         heap_pool_sizes(buf_heaps, &a->buffer_capacity, &a->buffer_used);
+        u64 small_buffer_capacity, small_buffer_used;
+        heap_pool_sizes(small_buf_heaps, &small_buffer_capacity, &small_buffer_used);
+        a->buffer_capacity += small_buffer_capacity;
+        a->buffer_used += small_buffer_used;
         os_unfair_lock_unlock(&buf_heap_lock);
         os_unfair_lock_lock(&residency_lock);
         // removeAllocation only stages a removal. Under pressure, finish
