@@ -66,8 +66,18 @@ pub enum Atom {
 pub struct Bools {
     /// (variable, low, high); nodes 0 and 1 are the constants.
     nodes: Vec<(u32, Bool, Bool)>,
-    unique: Map<(u32, Bool, Bool), Bool>,
-    memo: Map<(Bool, Bool, Bool), Bool>,
+    /// Every node but the constants, found by its (variable, low, high): an open-addressed
+    /// table, at most half full, of node numbers with the top bits of their hash above them
+    /// ([`unique_slot`]; 0, which names a constant, is an empty slot). It holds exactly the
+    /// nodes past the constants, so it is made again from `nodes` when it grows.
+    unique: Vec<u32>,
+    /// The results of [`Self::ite`] lately asked for, (f, g, h, result), an entry by the hash
+    /// of its arguments that a later one overwrites (`u32::MAX`: empty). A result it lost is
+    /// made again from nodes that are all still in `unique`, so it makes no new node: the
+    /// nodes and their numbers are those of a memo that forgets nothing.
+    memo: Vec<[u32; 4]>,
+    /// Results stored in `memo` since it last grew.
+    memo_stored: usize,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
@@ -147,9 +157,45 @@ const TERMINAL: u32 = u32::MAX;
 const MAX_NODES: usize = 1 << 21;
 /// Case splits [`Bools::meet`] makes before it gives up.
 const MAX_MEET: usize = 1 << 16;
-/// Cap the `ite` memo table so complex shaders cannot trigger multi-tens-of-MB
-/// HashMap resizes (e.g. 35 MB at 2^21 buckets) under concurrent compilation.
-const MAX_MEMO: usize = 1 << 18;
+// Packed tables adapted from larpcity/larp dc8fb7b (Dr.Jumbled), GPL-3.0-or-later.
+/// Bits of a node number in a slot of [`Bools::unique`] (every node number is below
+/// `MAX_NODES`); the hash bits above them tell most other nodes apart without reading them.
+const NODE_BITS: u32 = MAX_NODES.trailing_zeros();
+const _: () = assert!(MAX_NODES.is_power_of_two() && NODE_BITS < 32);
+/// Slots in a fresh `unique` table; it doubles when more than half full.
+const UNIQUE_MIN: usize = 1 << 8;
+
+/// The hash of a node (variable, low, high) for [`Bools::unique`]: its low bits pick the
+/// first slot to look at, its top bits go into the slot.
+#[inline]
+fn unique_hash(v: u32, lo: Bool, hi: Bool) -> u64 {
+    // (node numbers fit in `NODE_BITS`; a variable past the bits left only shares a hash)
+    let k = u64::from(lo.0) | u64::from(hi.0) << NODE_BITS | u64::from(v) << (2 * NODE_BITS);
+    // MurmurHash3's finalizer: every bit of the key moves every bit of the hash.
+    let k = (k ^ k >> 33).wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    let k = (k ^ k >> 33).wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    k ^ k >> 33
+}
+
+/// The slot of node `b` of hash `h` in [`Bools::unique`].
+#[inline]
+fn unique_slot(h: u64, b: Bool) -> u32 {
+    ((h >> (32 + NODE_BITS)) as u32) << NODE_BITS | b.0
+}
+
+/// Slots in a fresh `ite` cache ([`Bools::memo`]), kept small as most shaders never fill it:
+/// it grows 4x when an eighth full, up to `MEMO_MAX`.
+const MEMO_MIN: usize = 1 << 8;
+/// Cap on the lossy `ite` cache (16 bytes a slot, so 16 MiB at most).
+const MEMO_MAX: usize = 1 << 20;
+
+/// The slot of `ite(f, g, h)` in a [`Bools::memo`] of `len` slots.
+#[inline]
+fn memo_slot(f: Bool, g: Bool, h: Bool, len: usize) -> usize {
+    let x = (u64::from(f.0) | u64::from(g.0) << 32).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ u64::from(h.0).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    ((x ^ x >> 29) as usize) & (len - 1)
+}
 
 impl Bools {
     fn new() -> Self {
@@ -158,8 +204,9 @@ impl Bools {
                 (TERMINAL, Bool::FALSE, Bool::FALSE),
                 (TERMINAL, Bool::TRUE, Bool::TRUE),
             ],
-            unique: Map::default(),
-            memo: Map::default(),
+            unique: vec![0; UNIQUE_MIN],
+            memo: vec![[u32::MAX; 4]; MEMO_MIN],
+            memo_stored: 0,
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
@@ -213,8 +260,20 @@ impl Bools {
         if lo == hi {
             return lo;
         }
-        if let Some(&b) = self.unique.get(&(v, lo, hi)) {
-            return b;
+        let h = unique_hash(v, lo, hi);
+        let tag = unique_slot(h, Bool::FALSE);
+        let mask = self.unique.len() - 1;
+        let mut at = h as usize & mask;
+        loop {
+            let slot = self.unique[at];
+            if slot == 0 {
+                break;
+            }
+            let b = Bool(slot & ((1 << NODE_BITS) - 1));
+            if slot ^ b.0 == tag && self.nodes[b.0 as usize] == (v, lo, hi) {
+                return b;
+            }
+            at = (at + 1) & mask;
         }
         if self.nodes.len() >= MAX_NODES {
             // The caller fails once it sees `overflow`.
@@ -223,8 +282,43 @@ impl Bools {
         }
         let b = Bool(self.nodes.len() as u32);
         self.nodes.push((v, lo, hi));
-        self.unique.insert((v, lo, hi), b);
+        if 2 * (self.nodes.len() - 2) > self.unique.len() {
+            self.remake_unique(2 * self.unique.len());
+        } else {
+            self.unique[at] = unique_slot(h, b);
+        }
         b
+    }
+
+    /// `unique` made again, with `slots` slots, from `nodes`.
+    fn remake_unique(&mut self, slots: usize) {
+        self.unique.clear();
+        self.unique.resize(slots, 0);
+        let mask = slots - 1;
+        for (b, &(v, lo, hi)) in self.nodes.iter().enumerate().skip(2) {
+            let h = unique_hash(v, lo, hi);
+            let mut at = h as usize & mask;
+            while self.unique[at] != 0 {
+                at = (at + 1) & mask;
+            }
+            self.unique[at] = unique_slot(h, Bool(b as u32));
+        }
+    }
+
+    fn find_node(&self, v: u32, lo: Bool, hi: Bool) -> Option<Bool> {
+        let h = unique_hash(v, lo, hi);
+        let tag = unique_slot(h, Bool::FALSE);
+        let mask = self.unique.len() - 1;
+        let mut at = h as usize & mask;
+        loop {
+            let slot = self.unique[at];
+            if slot == 0 { return None; }
+            let b = Bool(slot & ((1 << NODE_BITS) - 1));
+            if slot ^ b.0 == tag && self.nodes[b.0 as usize] == (v, lo, hi) {
+                return Some(b);
+            }
+            at = (at + 1) & mask;
+        }
     }
 
     /// Cofactors of `b` for `v`, which is `b`'s top variable or above it.
@@ -248,8 +342,10 @@ impl Bools {
         if (g, h) == (Bool::TRUE, Bool::FALSE) {
             return f;
         }
-        if let Some(&r) = self.memo.get(&(f, g, h)) {
-            return r;
+        let slot = memo_slot(f, g, h, self.memo.len());
+        let e = self.memo[slot];
+        if e[0] == f.0 && e[1] == g.0 && e[2] == h.0 {
+            return Bool(e[3]);
         }
         let top = |b: Bool| self.nodes[b.0 as usize].0;
         let v = top(f).min(top(g)).min(top(h));
@@ -258,10 +354,20 @@ impl Bools {
         let hi = self.ite(f1, g1, h1);
         let r = self.mk(v, lo, hi);
         if !self.overflow {
-            if self.memo.len() >= MAX_MEMO {
-                self.memo.clear();
+            // (the table grows, keeping its results, while it is an eighth full, up to its cap: a
+            // larger one forgets less)
+            self.memo_stored += 1;
+            if self.memo_stored * 8 > self.memo.len() && self.memo.len() < MEMO_MAX {
+                let grown = (self.memo.len() * 4).min(MEMO_MAX);
+                let old = std::mem::replace(&mut self.memo, vec![[u32::MAX; 4]; grown]);
+                for e in old.into_iter().filter(|e| e[0] != u32::MAX) {
+                    let at = memo_slot(Bool(e[0]), Bool(e[1]), Bool(e[2]), self.memo.len());
+                    self.memo[at] = e;
+                }
+                self.memo_stored = 0;
             }
-            self.memo.insert((f, g, h), r);
+            let slot = memo_slot(f, g, h, self.memo.len());
+            self.memo[slot] = [f.0, g.0, h.0, r.0];
         }
         r
     }
@@ -334,9 +440,7 @@ impl Bools {
     /// The value `atom` has in every lane meeting `facts` (as [`Bools::meet`]
     /// takes them), if they decide it.
     pub fn decides(&self, facts: &[(Bool, bool)], atom: Atom) -> Option<bool> {
-        let x = *self
-            .unique
-            .get(&(*self.ids.get(&atom)?, Bool::FALSE, Bool::TRUE))?;
+        let x = self.find_node(*self.ids.get(&atom)?, Bool::FALSE, Bool::TRUE)?;
         let can = |value| self.meet(&[facts, &[(x, value)]].concat());
         match (can(false), can(true)) {
             (false, true) => Some(true),
@@ -2429,4 +2533,197 @@ mod tests {
             );
         }
     }
+}
+
+#[cfg(test)]
+mod packed_tests {
+    use super::*;
+    /// A small xorshift generator: the same operations on every run.
+    fn next(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// The table as a map for each of its parts, the memo forgetting nothing. [`Bools`] must
+    /// number its nodes as this does: the numbers name the conditions every later pass reads,
+    /// so a translation follows them byte for byte.
+    struct Reference {
+        nodes: Vec<(u32, u32, u32)>,
+        unique: Map<(u32, u32, u32), u32>,
+        memo: Map<(u32, u32, u32), u32>,
+    }
+
+    impl Reference {
+        fn new() -> Self {
+            Reference {
+                nodes: vec![(TERMINAL, 0, 0), (TERMINAL, 1, 1)],
+                unique: Map::default(),
+                memo: Map::default(),
+            }
+        }
+
+        fn mk(&mut self, v: u32, lo: u32, hi: u32) -> u32 {
+            if lo == hi {
+                return lo;
+            }
+            if let Some(&b) = self.unique.get(&(v, lo, hi)) {
+                return b;
+            }
+            let b = self.nodes.len() as u32;
+            self.nodes.push((v, lo, hi));
+            self.unique.insert((v, lo, hi), b);
+            b
+        }
+
+        fn ite(&mut self, f: u32, g: u32, h: u32) -> u32 {
+            if f == 1 || g == h {
+                return g;
+            }
+            if f == 0 {
+                return h;
+            }
+            if (g, h) == (1, 0) {
+                return f;
+            }
+            if let Some(&r) = self.memo.get(&(f, g, h)) {
+                return r;
+            }
+            let top = |b: u32| self.nodes[b as usize].0;
+            let v = top(f).min(top(g)).min(top(h));
+            let split = |s: &Self, b: u32| match s.nodes[b as usize] {
+                (bv, lo, hi) if bv == v => (lo, hi),
+                _ => (b, b),
+            };
+            let ((f0, f1), (g0, g1), (h0, h1)) = (split(self, f), split(self, g), split(self, h));
+            let lo = self.ite(f0, g0, h0);
+            let hi = self.ite(f1, g1, h1);
+            let r = self.mk(v, lo, hi);
+            if self.memo.len() >= 1 << 18 { self.memo.clear(); }
+            self.memo.insert((f, g, h), r);
+            r
+        }
+    }
+
+    /// Random functions over `atoms` variables made in both tables, `steps` operations or
+    /// until there are `MAX_NODES / 8` nodes; each result must be the same node in both.
+    /// Every `wipe` steps `ite`'s memo forgets all it holds, the worst a lossy memo can do.
+    fn same_as_reference(b: &mut Bools, seed: u64, atoms: u32, steps: usize, wipe: usize) {
+        let mut state = seed;
+        let mut r = Reference::new();
+        let mut pool: Vec<Bool> = vec![Bool::FALSE, Bool::TRUE];
+        for a in 0..atoms {
+            let x = b.atom(Atom::Lane(Value(a)), a as usize);
+            assert_eq!(x.0, r.mk(a, 0, 1));
+            pool.push(x);
+        }
+        for step in 1..=steps {
+            let mut pick = || pool[next(&mut state) as usize % pool.len()];
+            let (f, g, h) = (pick(), pick(), pick());
+            let (got, want) = match next(&mut state) % 4 {
+                0 => (b.and(f, g), r.ite(f.0, g.0, 0)),
+                1 => (b.or(f, g), r.ite(f.0, 1, g.0)),
+                2 => {
+                    let ng = r.ite(g.0, 0, 1);
+                    (b.xor(f, g), r.ite(f.0, ng, g.0))
+                }
+                _ => (b.ite(f, g, h), r.ite(f.0, g.0, h.0)),
+            };
+            assert_eq!(got.0, want, "step {step}");
+            pool.push(got);
+            if step % wipe == 0 {
+                b.memo.fill([u32::MAX; 4]);
+            }
+            if r.nodes.len() > MAX_NODES / 8 {
+                break;
+            }
+        }
+        let nodes: Vec<(u32, u32, u32)> =
+            b.nodes.iter().map(|&(v, lo, hi)| (v, lo.0, hi.0)).collect();
+        assert_eq!(nodes, r.nodes);
+        assert!(!b.overflow);
+    }
+
+    /// Every node is found again by its (variable, low, high), and `unique` holds each one
+    /// but the constants once, at most half full.
+    fn unique_holds_every_node(b: &mut Bools) {
+        let count = b.nodes.len();
+        for n in 2..count {
+            let (v, lo, hi) = b.nodes[n];
+            assert_eq!(b.mk(v, lo, hi), Bool(n as u32));
+        }
+        assert_eq!(b.nodes.len(), count, "a node made again");
+        let mut held = vec![false; count];
+        for &slot in b.unique.iter().filter(|&&s| s != 0) {
+            let n = (slot & ((1 << NODE_BITS) - 1)) as usize;
+            let (v, lo, hi) = b.nodes[n];
+            let want = unique_slot(unique_hash(v, lo, hi), Bool(n as u32));
+            assert_eq!(slot, want, "node {n} mistagged");
+            let again = std::mem::replace(&mut held[n], true);
+            assert!(!again, "node {n} held twice");
+        }
+        assert!(!held[0] && !held[1], "a constant held");
+        assert!(held[2..].iter().all(|&h| h), "a node not held");
+        let (used, slots) = (count - 2, b.unique.len());
+        assert!(2 * used <= slots, "{used} nodes in {slots} slots");
+    }
+
+    #[test]
+    fn nodes_are_numbered_as_with_maps() {
+        let mut b = Bools::new();
+        same_as_reference(&mut b, 0x9E37_79B9_7F4A_7C15, 12, 20_000, usize::MAX);
+        // (far past the first table of each kind)
+        assert!(b.nodes.len() > 16 * UNIQUE_MIN, "{} nodes", b.nodes.len());
+        assert!(b.memo.len() > MEMO_MIN);
+        unique_holds_every_node(&mut b);
+    }
+
+    #[test]
+    fn a_memo_that_forgets_makes_no_other_node() {
+        let mut b = Bools::new();
+        same_as_reference(&mut b, 0xD1B5_4A32_D192_ED03, 10, 5_000, 7);
+        unique_holds_every_node(&mut b);
+    }
+
+    #[test]
+    #[ignore = "synthetic BDD timing; run in release mode with --nocapture"]
+    fn packed_tables_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        fn run(packed: bool) -> (std::time::Duration, u64) {
+            let start = Instant::now();
+            let mut checksum = 0u64;
+            for seed in 1..=8 {
+                let mut state = seed * 0x1234_5678;
+                let mut pool = vec![0u32, 1];
+                let mut b = Bools::new();
+                let mut r = Reference::new();
+                for a in 0..12 {
+                    pool.push(if packed { b.mk(a, Bool::FALSE, Bool::TRUE).0 } else { r.mk(a, 0, 1) });
+                }
+                for _ in 0..4000 {
+                    let mut pick = || pool[next(&mut state) as usize % pool.len()];
+                    let (f, g, h) = (pick(), pick(), pick());
+                    let v = if packed { b.ite(Bool(f), Bool(g), Bool(h)).0 } else { r.ite(f, g, h) };
+                    checksum = checksum.wrapping_add(u64::from(black_box(v)));
+                    pool.push(v);
+                }
+            }
+            (start.elapsed(), checksum)
+        }
+        let mut times = [Vec::new(), Vec::new()];
+        let mut expected = None;
+        for repeat in 0..8 {
+            for packed in if repeat % 2 == 0 { [false, true] } else { [true, false] } {
+                let (time, checksum) = run(packed);
+                assert_eq!(*expected.get_or_insert(checksum), checksum);
+                times[usize::from(packed)].push(time.as_secs_f64() * 1000.0);
+            }
+        }
+        for (label, samples) in ["map", "packed"].into_iter().zip(&mut times) {
+            samples.sort_by(f64::total_cmp);
+            println!("{label}: {:.3} ms median", (samples[3] + samples[4]) / 2.0);
+        }
+    }
+
 }
