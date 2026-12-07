@@ -71,7 +71,7 @@ fn small_texture_survivors_do_not_pin_large_texture_heaps() {
         m.release(texture.handle);
     }
     let after = m.memory_stats(true);
-    assert!(during.texture_used >= after.texture_used + (192 << 20), "{during:?} -> {after:?}");
+    assert!(during.device >= after.device + (192 << 20), "{during:?} -> {after:?}");
     assert!(after.texture_capacity <= before.texture_capacity + (16 << 20), "small survivors pinned large heaps: {before:?} -> {after:?}");
     // Read a survivor after empty-heap trimming, proving its contents remain.
     // SAFETY: the previous transfer has completed and the next has not started.
@@ -91,39 +91,41 @@ fn small_texture_survivors_do_not_pin_large_texture_heaps() {
 }
 
 #[test]
-fn large_private_textures_retire_without_shared_heap_slack() {
-    let Some(m) = bridge("large_private_textures_retire_without_shared_heap_slack") else { return };
+fn streamed_private_textures_retire_without_shared_heap_slack() {
+    let Some(m) = bridge("streamed_private_textures_retire_without_shared_heap_slack") else { return };
     let buffer = m.new_buffer(2048).expect("transfer buffer");
-    let before = m.memory_stats(true);
-    let mut textures: Vec<_> = (0..3).map(|_| m.texture(TextureArgs {
-        kind: 2, format: 70, width: 1536, height: 1536, usage: 1, storage: 2, ..Default::default()
-    }).expect("large private texture")).collect();
-    let during = m.memory_stats(true);
-    assert_eq!(during.texture_capacity, before.texture_capacity, "large textures must not reserve shared-heap slack");
-    assert!(during.device >= before.device + (27 << 20));
-    let live = textures.pop().unwrap();
-    // SAFETY: this live shared allocation has no GPU users yet.
-    unsafe { std::ptr::write_bytes(buffer.cpu as *mut u8, 0x6b, 2048) };
-    let mut stream = Stream::default();
-    stream.upload(buffer.handle, 0, 256, 2048, live.handle, 0, 0, [0; 3], [16, 8, 1]);
-    let serial = m.submit(&mut stream).expect("upload");
-    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
-    for texture in textures {
-        m.release(texture.handle);
+    for (side, bytes) in [(512, 1 << 20), (1536, 9 << 20)] {
+        let before = m.memory_stats(true);
+        let mut textures: Vec<_> = (0..3).map(|_| m.texture(TextureArgs {
+            kind: 2, format: 70, width: side, height: side, usage: 1, storage: 2, ..Default::default()
+        }).expect("streamed private texture")).collect();
+        let during = m.memory_stats(true);
+        assert_eq!(during.texture_capacity, before.texture_capacity, "streamed textures must not reserve shared-heap slack");
+        assert!(during.device >= before.device + 3 * bytes);
+        let live = textures.pop().unwrap();
+        // SAFETY: this live shared allocation has no GPU users yet.
+        unsafe { std::ptr::write_bytes(buffer.cpu as *mut u8, 0x6b, 2048) };
+        let mut stream = Stream::default();
+        stream.upload(buffer.handle, 0, 256, 2048, live.handle, 0, 0, [0; 3], [16, 8, 1]);
+        let serial = m.submit(&mut stream).expect("upload");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+        for texture in textures {
+            m.release(texture.handle);
+        }
+        let after = m.memory_stats(true);
+        assert!(after.device + 2 * bytes <= during.device, "{during:?} -> {after:?}");
+        // SAFETY: the upload completed; the readback has not been submitted yet.
+        unsafe { std::ptr::write_bytes(buffer.cpu as *mut u8, 0, 2048) };
+        let mut stream = Stream::default();
+        stream.download(live.handle, 0, 0, [0; 3], [16, 8, 1], buffer.handle, 0, 256, 2048);
+        let serial = m.submit(&mut stream).expect("download");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+        // SAFETY: the shared allocation is live and its GPU writer completed.
+        let rows = unsafe { std::slice::from_raw_parts(buffer.cpu as *const u8, 2048) };
+        assert!(rows.chunks_exact(256).all(|row| row[..64].iter().all(|&b| b == 0x6b)));
+        m.release(live.handle);
     }
-    let after = m.memory_stats(true);
-    assert!(after.device + (18 << 20) <= during.device, "{during:?} -> {after:?}");
-    // SAFETY: the upload completed; the readback has not been submitted yet.
-    unsafe { std::ptr::write_bytes(buffer.cpu as *mut u8, 0, 2048) };
-    let mut stream = Stream::default();
-    stream.download(live.handle, 0, 0, [0; 3], [16, 8, 1], buffer.handle, 0, 256, 2048);
-    let serial = m.submit(&mut stream).expect("download");
-    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
-    // SAFETY: the shared allocation is live and its GPU writer completed.
-    let rows = unsafe { std::slice::from_raw_parts(buffer.cpu as *const u8, 2048) };
-    assert!(rows.chunks_exact(256).all(|row| row[..64].iter().all(|&b| b == 0x6b)));
     m.release(buffer.handle);
-    m.release(live.handle);
     assert_eq!(m.errors(), 0);
 }
 

@@ -5594,19 +5594,16 @@ static NTSTATUS wait_serial(void *p)
     return 0;
 }
 
-// Private texture heap pools: separate long-lived render/depth targets (64 MiB
-// heaps) from streamed CPU-fed textures (32 MiB heaps) so transient loading
-// textures never pin render-target heaps and empty heaps reclaim cleanly.
+// Pool small sampled textures (8 MiB heaps) separately from long-lived
+// render/depth targets (64 MiB heaps). Larger sampled textures stand alone so
+// streaming churn cannot leave large holes pinned by unrelated survivors.
 static NSMutableArray<id<MTLHeap>> *tex_heaps;
-static NSMutableArray<id<MTLHeap>> *small_tex_heaps;
 static NSMutableArray<id<MTLHeap>> *rt_heaps;
 static NSMutableArray<id<MTLHeap>> *buf_heaps;
 static os_unfair_lock tex_heap_lock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock buf_heap_lock = OS_UNFAIR_LOCK_INIT;
-static const NSUInteger TEX_HEAP_BYTES = 32ull << 20;
-static const NSUInteger SMALL_TEX_HEAP_BYTES = 8ull << 20;
-static const NSUInteger SMALL_TEX_MAX_ALLOC = 256ull << 10;
-static const NSUInteger SHARED_TEX_MAX_ALLOC = 4ull << 20;
+static const NSUInteger TEX_HEAP_BYTES = 8ull << 20;
+static const NSUInteger SHARED_TEX_MAX_ALLOC = 256ull << 10;
 static const NSUInteger RT_HEAP_BYTES = 64ull << 20;
 static const NSUInteger TEX_HEAP_MAX_ALLOC = 64ull << 20;
 
@@ -5631,8 +5628,7 @@ static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger
 static void prune_empty_tex_heaps(void)
 {
     os_unfair_lock_lock(&tex_heap_lock);
-    prune_heap_pool_locked(tex_heaps, 2, &res_th_cnt, &res_th_bytes);
-    prune_heap_pool_locked(small_tex_heaps, 1, &res_th_cnt, &res_th_bytes);
+    prune_heap_pool_locked(tex_heaps, 1, &res_th_cnt, &res_th_bytes);
     prune_heap_pool_locked(rt_heaps, 1, &res_rh_cnt, &res_rh_bytes);
     os_unfair_lock_unlock(&tex_heap_lock);
     os_unfair_lock_lock(&buf_heap_lock);
@@ -5645,18 +5641,14 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
     MTLSizeAndAlign sa = [device heapTextureSizeAndAlignWithDescriptor:d];
     if (sa.size == 0 || sa.size > TEX_HEAP_MAX_ALLOC) return nil;
     int is_rt = (d.usage & MTLTextureUsageRenderTarget) != 0;
-    // Large non-render-target textures get standalone allocations: their
+    // Medium and large non-render-target textures get standalone allocations: their
     // retirement returns all backing instead of leaving holes in shared heaps.
     if (!is_rt && sa.size > SHARED_TEX_MAX_ALLOC) return nil;
-    // Keep small survivors from pinning the heaps used by large streaming
-    // textures. Metal still chooses the resource's size and alignment.
-    int is_small = !is_rt && sa.size <= SMALL_TEX_MAX_ALLOC;
     os_unfair_lock_lock(&tex_heap_lock);
     if (!tex_heaps) tex_heaps = [NSMutableArray new];
-    if (!small_tex_heaps) small_tex_heaps = [NSMutableArray new];
     if (!rt_heaps) rt_heaps = [NSMutableArray new];
-    NSMutableArray<id<MTLHeap>> *pool = is_rt ? rt_heaps : (is_small ? small_tex_heaps : tex_heaps);
-    NSUInteger heap_bytes = is_rt ? RT_HEAP_BYTES : (is_small ? SMALL_TEX_HEAP_BYTES : TEX_HEAP_BYTES);
+    NSMutableArray<id<MTLHeap>> *pool = is_rt ? rt_heaps : tex_heaps;
+    NSUInteger heap_bytes = is_rt ? RT_HEAP_BYTES : TEX_HEAP_BYTES;
     id<MTLTexture> t = nil;
     NSUInteger count = pool.count;
     // First-fit from oldest heap so long-lived textures pack into early heaps
@@ -5669,7 +5661,7 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
         }
     }
     if (!t) {
-        prune_heap_pool_locked(pool, (is_rt || is_small) ? 1 : 2, is_rt ? &res_rh_cnt : &res_th_cnt, is_rt ? &res_rh_bytes : &res_th_bytes);
+        prune_heap_pool_locked(pool, 1, is_rt ? &res_rh_cnt : &res_th_cnt, is_rt ? &res_rh_bytes : &res_th_bytes);
         MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
         hd.type = MTLHeapTypeAutomatic;
         hd.storageMode = MTLStorageModePrivate;
@@ -5984,14 +5976,9 @@ static NTSTATUS memory_stats(void *p)
         os_unfair_lock_lock(&tex_heap_lock);
         if (a->trim_empty) {
             prune_heap_pool_locked(tex_heaps, 0, &res_th_cnt, &res_th_bytes);
-            prune_heap_pool_locked(small_tex_heaps, 0, &res_th_cnt, &res_th_bytes);
             prune_heap_pool_locked(rt_heaps, 0, &res_rh_cnt, &res_rh_bytes);
         }
         heap_pool_sizes(tex_heaps, &a->texture_capacity, &a->texture_used);
-        u64 small_capacity, small_used;
-        heap_pool_sizes(small_tex_heaps, &small_capacity, &small_used);
-        a->texture_capacity += small_capacity;
-        a->texture_used += small_used;
         heap_pool_sizes(rt_heaps, &a->target_capacity, &a->target_used);
         os_unfair_lock_unlock(&tex_heap_lock);
         os_unfair_lock_lock(&buf_heap_lock);
@@ -6000,11 +5987,19 @@ static NTSTATUS memory_stats(void *p)
         heap_pool_sizes(buf_heaps, &a->buffer_capacity, &a->buffer_used);
         os_unfair_lock_unlock(&buf_heap_lock);
         os_unfair_lock_lock(&residency_lock);
+        // removeAllocation only stages a removal. Under pressure, finish
+        // retirement now instead of waiting for additions or 32 presents.
+        if (a->trim_empty && residency_removed) {
+            [residency commit];
+            residency_added = 0;
+            residency_removed = 0;
+        }
         a->resident = (u64)residency.allocatedSize;
         os_unfair_lock_unlock(&residency_lock);
-        a->device = (u64)device.currentAllocatedSize;
-        a->ok = 1;
     }
+    // Let autoreleased references from pruning drain before measuring.
+    a->device = (u64)device.currentAllocatedSize;
+    a->ok = 1;
     return 0;
 }
 
