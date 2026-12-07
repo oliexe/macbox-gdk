@@ -86,13 +86,20 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 
 ## Memory pressure
 
-Native Metal checks macOS's available-memory count once a second. Below 15%
-available it reduces idle texture retention to 128 MiB and free upload staging
-to 34 MiB. Below 8% it drains eligible idle textures and free staging. Cleanup
-remains active until memory recovers past separate thresholds, avoiding repeated
-cache refills around the low-memory mark. Texture retirement is bounded per pass;
-live descriptors, recently used textures, GPU-written contents and in-flight
-uploads retain their normal lifetimes. Empty native heaps are then released.
+Native Metal checks macOS's available-memory count and Metal allocations once a
+second. Below 15% available, or above two thirds of Metal's recommended working
+set, it reduces idle texture retention to 128 MiB and free upload staging to
+34 MiB. Below 8% available, or above three quarters of the working set, it drains
+eligible idle textures and free staging. Separate recovery thresholds avoid
+repeated cache refills. The GPU thresholds leave room for CPU allocations and
+other applications using unified memory.
+
+Each pressure pass retires at most 4,096 unused CPU-fed textures. Low pressure
+keeps a two-frame reuse grace period; critical pressure removes it. Retired
+textures leave the upload/tracking lists immediately instead of waiting for
+their normal 30-frame grace period. Live descriptors, GPU-written contents,
+recorded commands and in-flight uploads retain their normal lifetimes. Empty
+native heaps are then released.
 
 The `metal memory pressure` log appears on pressure changes and every five
 seconds while memory is low. `MACBOX_METAL_MEMORY_STATS=1` also enables it when

@@ -59,7 +59,12 @@ pub(crate) fn poll() -> bool {
     m.memory = host::memory();
     let old = current();
     let level = if enabled() {
-        m.memory.map_or(Pressure::Normal, |mem| old.update(mem.available, mem.total))
+        let host = m.memory.map_or(Pressure::Normal, |mem| old.update(mem.available, mem.total));
+        let gpu = super::metal().map_or(Pressure::Normal, |metal| {
+            let native = metal.memory_stats(false);
+            old.update_gpu(native.device, super::working_set())
+        });
+        host.max(gpu)
     } else {
         Pressure::Normal
     };

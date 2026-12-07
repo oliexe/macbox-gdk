@@ -300,9 +300,48 @@ pub(crate) fn evict_unused(frame: u64, pressure: crate::memory_pressure::Pressur
         }
     }
     if !retired.is_empty() {
+        detach_evicted();
         tracing::debug!(textures = retired.len(), mib = (unused - remaining) >> 20, ?pressure, "idle Metal textures retired");
     }
     drop(retired);
+}
+
+/// Cache eviction must also remove the tracking lists' owning references.
+/// Waiting for their normal 30-frame grace period defeats pressure reclamation
+/// when frames are slow. Recorded segments and in-flight work keep their Arcs.
+fn detach_evicted() {
+    let mut detached = Vec::new();
+    {
+        let mut viewed = VIEWED.write().unwrap_or_else(|e| e.into_inner());
+        let mut i = 0;
+        while i < viewed.len() {
+            let t = &viewed[i].tex;
+            if !t.is_evicted() || t.live_slots.load(Ordering::Acquire) != 0 {
+                i += 1;
+                continue;
+            }
+            let t = viewed.swap_remove(i).tex;
+            t.listed.store(false, Ordering::Release);
+            // A descriptor may have acquired the old copy before eviction.
+            // Preserve its tracking if add_slot raced with the removal.
+            if t.live_slots.load(Ordering::Acquire) > 0 && !t.gpu_written.load(Ordering::Acquire) {
+                if !t.listed.swap(true, Ordering::AcqRel) {
+                    viewed.push(ViewedEntry { tex: t, bit: AtomicU32::new(u32::MAX) });
+                }
+            } else {
+                detached.push(t);
+            }
+        }
+    }
+    let mut queued = UNTRIED.lock().unwrap_or_else(|e| e.into_inner());
+    let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *queued)
+        .into_iter()
+        .partition(|t| t.is_evicted() && t.live_slots.load(Ordering::Acquire) == 0);
+    *queued = kept;
+    drop(queued);
+    let trackers = detached.iter().filter_map(|t| t.take_tracked()).collect();
+    crate::watch::Tracked::drop_many(trackers);
+    drop(removed);
 }
 
 /// Diagnostic breakdown of `TEXTURES` (called only when `MACBOX_METAL_STATS` is set).
@@ -2545,16 +2584,20 @@ mod tests {
         let memory = unsafe { VirtualAlloc(std::ptr::null(), 4 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
         assert!(!memory.is_null());
         let textures: Vec<_> = (0..4).map(|i| texture_of(memory as usize + (i << 16), &desc).unwrap()).collect();
+        add_slot(&textures[0]);
+        remove_slot(&textures[0]);
         for t in &textures {
             t.last_used.store(0, Ordering::Relaxed);
         }
         textures[1].live_slots.store(1, Ordering::Relaxed);
+        textures[2].live_slots.store(1, Ordering::Relaxed);
         textures[2].last_used.store(99, Ordering::Relaxed);
         note_unordered(&textures[3]);
         evict_unused(100, Pressure::Critical);
         assert!(textures[0].is_evicted(), "cold CPU copy retired");
+        assert_eq!(Arc::strong_count(&textures[0]), 1, "tracking and upload queues must release an evicted copy without advancing frames");
         assert!(!textures[1].is_evicted(), "descriptor still names this texture");
-        assert!(!textures[2].is_evicted(), "recently used texture stays warm");
+        assert!(!textures[2].is_evicted(), "recently used live texture stays warm");
         assert!(!textures[3].is_evicted(), "GPU-written contents cannot be reconstructed");
         assert!(texture_of(memory as usize, &desc).is_some_and(|t| !Arc::ptr_eq(&t, &textures[0])));
         // Drop synthetic cache entries without changing global frame state.

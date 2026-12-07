@@ -3,7 +3,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Pressure {
     #[default]
     Normal,
@@ -12,6 +12,24 @@ pub(crate) enum Pressure {
 }
 
 impl Pressure {
+    /// Leave room for CPU allocations and other applications sharing unified
+    /// memory. This requests cache reclamation; it never rejects a live allocation.
+    pub(crate) fn update_gpu(self, allocated: u64, working_set: u64) -> Self {
+        if working_set == 0 {
+            return Self::Normal;
+        }
+        let low = working_set / 3 * 2;
+        let critical = working_set / 4 * 3;
+        let recovered = working_set / 5 * 3;
+        if allocated >= critical || (self == Self::Critical && allocated >= low) {
+            Self::Critical
+        } else if allocated >= low || (self != Self::Normal && allocated >= recovered) {
+            Self::Low
+        } else {
+            Self::Normal
+        }
+    }
+
     /// macOS's reclaimable memory, with hysteresis so caches do not refill
     /// each time the available count crosses a single threshold.
     pub(crate) fn update(self, available: u64, total: u64) -> Self {
@@ -73,13 +91,13 @@ pub(crate) fn texture_trim(
     let trim = match pressure {
         Pressure::Critical => TextureTrim {
             keep_unused: 0,
-            min_age: 4,
-            max_count: 256,
+            min_age: 0,
+            max_count: 4096,
         },
         Pressure::Low => TextureTrim {
             keep_unused: 128 << 20,
-            min_age: 30,
-            max_count: 256,
+            min_age: 2,
+            max_count: 4096,
         },
         Pressure::Normal => {
             let total = live.saturating_add(unused);
@@ -131,12 +149,12 @@ mod tests {
         let low = texture_trim(ws, ram, live, unused, Pressure::Low).unwrap();
         assert_eq!(
             (low.keep_unused, low.min_age, low.max_count),
-            (128 << 20, 30, 256)
+            (128 << 20, 2, 4096)
         );
         let critical = texture_trim(ws, ram, live, unused, Pressure::Critical).unwrap();
         assert_eq!(
             (critical.keep_unused, critical.min_age, critical.max_count),
-            (0, 4, 256)
+            (0, 0, 4096)
         );
         assert!(texture_trim(ws, ram, live, 0, Pressure::Critical).is_none());
         assert!(texture_trim(ws, ram, live, 128 << 20, Pressure::Low).is_none());
@@ -155,5 +173,17 @@ mod tests {
         assert_eq!(Pressure::Normal.staging_limits(), (32, 256));
         assert_eq!(Pressure::Low.staging_limits(), (4, 32));
         assert_eq!(Pressure::Critical.staging_limits(), (0, 0));
+    }
+
+    #[test]
+    fn gpu_allocations_trigger_reclamation_before_the_working_set_limit() {
+        let ws = 30 << 30;
+        assert_eq!(Pressure::Normal.update_gpu(19 << 30, ws), Pressure::Normal);
+        assert_eq!(Pressure::Normal.update_gpu(20 << 30, ws), Pressure::Low);
+        assert_eq!(Pressure::Low.update_gpu(23 << 30, ws), Pressure::Critical);
+        assert_eq!(Pressure::Critical.update_gpu(21 << 30, ws), Pressure::Critical);
+        assert_eq!(Pressure::Critical.update_gpu(19 << 30, ws), Pressure::Low);
+        assert_eq!(Pressure::Low.update_gpu(17 << 30, ws), Pressure::Normal);
+        assert_eq!(Pressure::Critical.update_gpu(23 << 30, 0), Pressure::Normal);
     }
 }
