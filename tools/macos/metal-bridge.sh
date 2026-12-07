@@ -5594,10 +5594,12 @@ static NTSTATUS wait_serial(void *p)
     return 0;
 }
 
-// Separate small and medium sampled textures in 8 MiB heaps. Pooling bounds
-// residency-set churn; small blocks limit backing pinned by sparse survivors.
+// Separate sampled textures by allocation size so small survivors cannot
+// pin the backing of larger streaming textures. Bounded size classes keep
+// residency-set churn low without retaining a heap per distinct descriptor.
 // Large sampled textures stand alone; render/depth targets use 64 MiB heaps.
-static NSMutableArray<id<MTLHeap>> *tex_heaps;
+enum { TEX_HEAP_CLASSES = 4 };
+static NSMutableArray<id<MTLHeap>> *tex_heaps[TEX_HEAP_CLASSES];
 static NSMutableArray<id<MTLHeap>> *small_tex_heaps;
 static NSMutableArray<id<MTLHeap>> *rt_heaps;
 static NSMutableArray<id<MTLHeap>> *buf_heaps;
@@ -5631,7 +5633,8 @@ static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger
 static void prune_empty_tex_heaps(void)
 {
     os_unfair_lock_lock(&tex_heap_lock);
-    prune_heap_pool_locked(tex_heaps, 1, &res_th_cnt, &res_th_bytes);
+    for (NSUInteger k = 0; k < TEX_HEAP_CLASSES; k++)
+        prune_heap_pool_locked(tex_heaps[k], 1, &res_th_cnt, &res_th_bytes);
     prune_heap_pool_locked(small_tex_heaps, 1, &res_th_cnt, &res_th_bytes);
     prune_heap_pool_locked(rt_heaps, 1, &res_rh_cnt, &res_rh_bytes);
     os_unfair_lock_unlock(&tex_heap_lock);
@@ -5649,12 +5652,25 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
     // retirement returns all backing instead of leaving holes in shared heaps.
     if (!is_rt && sa.size > SHARED_TEX_MAX_ALLOC) return nil;
     int is_small = !is_rt && sa.size <= SMALL_TEX_MAX_ALLOC;
+    // Medium classes end at 512 KiB, 1 MiB, 2 MiB and 4 MiB.
+    NSUInteger size_class = 0;
+    NSUInteger class_max = SMALL_TEX_MAX_ALLOC << 1;
+    while (size_class + 1 < TEX_HEAP_CLASSES && sa.size > class_max) {
+        size_class++;
+        class_max <<= 1;
+    }
     os_unfair_lock_lock(&tex_heap_lock);
-    if (!tex_heaps) tex_heaps = [NSMutableArray new];
+    if (!tex_heaps[size_class]) tex_heaps[size_class] = [NSMutableArray new];
     if (!small_tex_heaps) small_tex_heaps = [NSMutableArray new];
     if (!rt_heaps) rt_heaps = [NSMutableArray new];
-    NSMutableArray<id<MTLHeap>> *pool = is_rt ? rt_heaps : (is_small ? small_tex_heaps : tex_heaps);
+    NSMutableArray<id<MTLHeap>> *pool = is_rt ? rt_heaps : (is_small ? small_tex_heaps : tex_heaps[size_class]);
     NSUInteger heap_bytes = is_rt ? RT_HEAP_BYTES : (is_small ? SMALL_TEX_HEAP_BYTES : TEX_HEAP_BYTES);
+    if (!is_rt && !is_small) {
+        // Avoid reserving an unusable tail when only a few medium textures
+        // fit in a block. Alignment is supplied by Metal, not assumed here.
+        NSUInteger slot_bytes = ((sa.size + sa.align - 1) / sa.align) * sa.align;
+        heap_bytes = (heap_bytes / slot_bytes) * slot_bytes;
+    }
     id<MTLTexture> t = nil;
     NSUInteger count = pool.count;
     // First-fit from oldest heap so long-lived textures pack into early heaps
@@ -5981,15 +5997,18 @@ static NTSTATUS memory_stats(void *p)
     @autoreleasepool {
         os_unfair_lock_lock(&tex_heap_lock);
         if (a->trim_empty) {
-            prune_heap_pool_locked(tex_heaps, 0, &res_th_cnt, &res_th_bytes);
+            for (NSUInteger k = 0; k < TEX_HEAP_CLASSES; k++)
+                prune_heap_pool_locked(tex_heaps[k], 0, &res_th_cnt, &res_th_bytes);
             prune_heap_pool_locked(small_tex_heaps, 0, &res_th_cnt, &res_th_bytes);
             prune_heap_pool_locked(rt_heaps, 0, &res_rh_cnt, &res_rh_bytes);
         }
-        heap_pool_sizes(tex_heaps, &a->texture_capacity, &a->texture_used);
-        u64 small_capacity, small_used;
-        heap_pool_sizes(small_tex_heaps, &small_capacity, &small_used);
-        a->texture_capacity += small_capacity;
-        a->texture_used += small_used;
+        heap_pool_sizes(small_tex_heaps, &a->texture_capacity, &a->texture_used);
+        for (NSUInteger k = 0; k < TEX_HEAP_CLASSES; k++) {
+            u64 capacity, used;
+            heap_pool_sizes(tex_heaps[k], &capacity, &used);
+            a->texture_capacity += capacity;
+            a->texture_used += used;
+        }
         heap_pool_sizes(rt_heaps, &a->target_capacity, &a->target_used);
         os_unfair_lock_unlock(&tex_heap_lock);
         os_unfair_lock_lock(&buf_heap_lock);

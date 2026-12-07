@@ -166,6 +166,33 @@ fn medium_texture_survivor_pins_at_most_one_small_heap() {
     assert_eq!(m.errors(), 0);
 }
 
+#[test]
+fn medium_texture_size_classes_reclaim_streaming_bursts() {
+    let Some(m) = bridge("medium_texture_size_classes_reclaim_streaming_bursts") else { return };
+    let before = m.memory_stats(true);
+    let mut large = Vec::new();
+    let mut survivors = Vec::new();
+    // Both sizes are medium allocations. In one pool, each 1 MiB survivor
+    // can keep the space of an adjacent 3 MiB transient allocation reserved.
+    for _ in 0..48 {
+        for (width, height, output) in [(1024, 768, &mut large), (512, 512, &mut survivors)] {
+            output.push(m.texture(TextureArgs { kind: 2, format: 70, width, height, usage: 1, storage: 2, ..Default::default() }).expect("private texture"));
+        }
+    }
+    let during = m.memory_stats(true);
+    assert!(during.texture_used >= before.texture_used + (192 << 20), "{during:?}");
+    for texture in large {
+        m.release(texture.handle);
+    }
+    let after = m.memory_stats(true);
+    assert!(after.texture_capacity <= before.texture_capacity + (56 << 20), "medium survivors pinned streaming heaps: {before:?} -> {after:?}");
+    for texture in survivors {
+        m.release(texture.handle);
+    }
+    assert_eq!(m.memory_stats(true).texture_used, before.texture_used);
+    assert_eq!(m.errors(), 0);
+}
+
 /// Committed memory of our own, 64 KiB aligned as title memory is.
 struct Memory {
     at: *mut u8,
