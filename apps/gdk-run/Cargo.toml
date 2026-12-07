@@ -21,6 +21,10 @@ clap.workspace = true
 walkdir.workspace = true
 tracing.workspace = true
 
+# Rust allocations in the Wine-hosted runtime; leaves host tools and C heaps alone.
+[target.'cfg(windows)'.dependencies]
+mimalloc = { version = "0.1.52", default-features = false }
+
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.

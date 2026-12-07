@@ -138,10 +138,8 @@ enum Console {
     SeriesS,
 }
 
-/// Diagnostics: the heap bytes Rust code holds, for the statistics.
-#[cfg(all(windows, feature = "diagnostics"))]
-#[global_allocator]
-static ALLOC: gdk_gpu::CountingAlloc = gdk_gpu::CountingAlloc;
+#[cfg(windows)]
+mod allocator;
 
 fn main() -> Result<()> {
     gdk_core::logging::init("info");

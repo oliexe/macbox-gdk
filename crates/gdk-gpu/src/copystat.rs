@@ -479,7 +479,7 @@ pub(crate) fn log(frames: f64) {
 
 /// A global allocator that counts the bytes Rust code holds (the
 /// statistics' "our heap"; the binary installs it in diagnostics builds).
-pub struct CountingAlloc;
+pub struct CountingAlloc<A: std::alloc::GlobalAlloc = std::alloc::System>(pub A);
 
 /// Bytes [`CountingAlloc`] has handed out and not taken back.
 pub(crate) static HEAP_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -713,12 +713,12 @@ mod bench {
     }
 }
 
-// SAFETY: every call goes to the system allocator unchanged; only counted.
-unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
+// SAFETY: every call goes to the same wrapped allocator unchanged; only counted.
+unsafe impl<A: std::alloc::GlobalAlloc> std::alloc::GlobalAlloc for CountingAlloc<A> {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         let started = (layout.size() >= BIG).then(std::time::Instant::now);
         // SAFETY: the caller's layout, passed on.
-        let p = unsafe { std::alloc::System.alloc(layout) };
+        let p = unsafe { self.0.alloc(layout) };
         if !p.is_null() {
             if let Some(started) = started {
                 big(
@@ -738,7 +738,7 @@ unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         let started = (layout.size() >= BIG).then(std::time::Instant::now);
         // SAFETY: as above.
-        let p = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        let p = unsafe { self.0.alloc_zeroed(layout) };
         if !p.is_null() {
             if let Some(started) = started {
                 big(
@@ -759,7 +759,7 @@ unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
         HEAP_BYTES.fetch_sub(layout.size() as u64, Relaxed);
         let started = (layout.size() >= BIG).then(std::time::Instant::now);
         // SAFETY: a block this allocator handed out with this layout.
-        unsafe { std::alloc::System.dealloc(p, layout) }
+        unsafe { self.0.dealloc(p, layout) }
         if let Some(started) = started {
             big(
                 [C::BigFreed, C::BigFreedBytes, C::BigFreedNs],
@@ -772,7 +772,7 @@ unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
     unsafe fn realloc(&self, p: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
         let started = (layout.size().max(size) >= BIG).then(std::time::Instant::now);
         // SAFETY: as above.
-        let q = unsafe { std::alloc::System.realloc(p, layout, size) };
+        let q = unsafe { self.0.realloc(p, layout, size) };
         if !q.is_null() {
             if let Some(started) = started {
                 big(
@@ -814,17 +814,18 @@ mod alloc_tests {
     #[test]
     fn only_blocks_of_their_own_mapping_are_counted() {
         let layout = |size: usize| Layout::from_size_align(size, 16).unwrap();
+        let alloc = CountingAlloc(std::alloc::System);
         let before = big_counts();
         // SAFETY: each block is freed with the layout it was made with.
         unsafe {
-            let small = CountingAlloc.alloc(layout(BIG - 4096));
+            let small = alloc.alloc(layout(BIG - 4096));
             assert!(!small.is_null());
-            CountingAlloc.dealloc(small, layout(BIG - 4096));
-            let p = CountingAlloc.alloc(layout(BIG));
+            alloc.dealloc(small, layout(BIG - 4096));
+            let p = alloc.alloc(layout(BIG));
             assert!(!p.is_null());
-            let q = CountingAlloc.realloc(p, layout(BIG), 2 * BIG);
+            let q = alloc.realloc(p, layout(BIG), 2 * BIG);
             assert!(!q.is_null());
-            CountingAlloc.dealloc(q, layout(2 * BIG));
+            alloc.dealloc(q, layout(2 * BIG));
         }
         let after = big_counts();
         let grew: Vec<u64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
