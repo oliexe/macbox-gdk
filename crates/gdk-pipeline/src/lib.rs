@@ -10,8 +10,10 @@
 //! a game update or a converter fix only redoes what changed.
 
 mod cache;
+mod shader_inputs;
 
 pub use cache::{Cache, make_dir};
+pub use shader_inputs::{PrepareProgress, ShaderInputs, ShaderOutcome};
 
 /// A deterministic transformation of one input into one output.
 pub trait Converter: Send + Sync {

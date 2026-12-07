@@ -102,6 +102,9 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     gdk_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    if execute {
+        gdk_gpu::shader_warmup::use_inputs(cfg.cache_subdir(&format!("shader-inputs/{hash}"))?)?;
+    }
     let image = gdk_loader::load(&prepared, &images)?;
     drop(prepared);
     gdk_hle::runtime::set_main_image(image.base());

@@ -123,6 +123,8 @@ mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
 #[cfg(windows)]
+pub mod shader_warmup;
+#[cfg(windows)]
 mod shadow;
 #[cfg(any(windows, test))]
 mod copy_back_spans;

@@ -428,7 +428,10 @@ fn translate(
 ) -> (Result<Translated, String>, bool) {
     let (host, cached) = match options {
         Some(options) => crate::shader_cache::host_shader_with(container, options),
-        None => crate::shader_cache::host_shader(container),
+        None => {
+            crate::shader_warmup::record(container);
+            crate::shader_cache::host_shader(container)
+        }
     };
     (host.and_then(|host| with_resources(container, host)), cached)
 }
