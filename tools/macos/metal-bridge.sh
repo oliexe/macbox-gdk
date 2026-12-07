@@ -5606,6 +5606,7 @@ static os_unfair_lock buf_heap_lock = OS_UNFAIR_LOCK_INIT;
 static const NSUInteger TEX_HEAP_BYTES = 32ull << 20;
 static const NSUInteger SMALL_TEX_HEAP_BYTES = 8ull << 20;
 static const NSUInteger SMALL_TEX_MAX_ALLOC = 256ull << 10;
+static const NSUInteger SHARED_TEX_MAX_ALLOC = 4ull << 20;
 static const NSUInteger RT_HEAP_BYTES = 64ull << 20;
 static const NSUInteger TEX_HEAP_MAX_ALLOC = 64ull << 20;
 
@@ -5644,6 +5645,9 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
     MTLSizeAndAlign sa = [device heapTextureSizeAndAlignWithDescriptor:d];
     if (sa.size == 0 || sa.size > TEX_HEAP_MAX_ALLOC) return nil;
     int is_rt = (d.usage & MTLTextureUsageRenderTarget) != 0;
+    // Large non-render-target textures get standalone allocations: their
+    // retirement returns all backing instead of leaving holes in shared heaps.
+    if (!is_rt && sa.size > SHARED_TEX_MAX_ALLOC) return nil;
     // Keep small survivors from pinning the heaps used by large streaming
     // textures. Metal still chooses the resource's size and alignment.
     int is_small = !is_rt && sa.size <= SMALL_TEX_MAX_ALLOC;
