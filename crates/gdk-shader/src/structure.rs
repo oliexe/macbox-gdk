@@ -214,6 +214,19 @@ impl Bools {
         }
     }
 
+    /// `Bools::new()` in place, keeping the capacity of every table (never iterated, so
+    /// their room changes no result).
+    fn clear(&mut self) {
+        self.nodes.truncate(2);
+        self.unique.fill(0);
+        self.memo.fill([u32::MAX; 4]);
+        self.memo_stored = 0;
+        self.atoms.clear();
+        self.born.clear();
+        self.ids.clear();
+        self.overflow = false;
+    }
+
     /// The atom tested at the top of `b` and the results when it is false
     /// and true; `None` for the constants.
     pub fn node(&self, b: Bool) -> Option<(Atom, Bool, Bool)> {
@@ -893,7 +906,7 @@ impl<'a> Lanes<'a> {
     }
 
     fn reset(&mut self) {
-        self.b = Bools::new();
+        self.b.clear();
         self.masks.clear();
         self.other.clear();
         self.scc_lane.clear();
@@ -2725,5 +2738,25 @@ mod packed_tests {
             println!("{label}: {:.3} ms median", (samples[3] + samples[4]) / 2.0);
         }
     }
+    #[test]
+    fn cleared_is_new() {
+        let mut b = Bools::new();
+        same_as_reference(&mut b, 0xA076_1D64_78BD_642F, 12, 10_000, usize::MAX);
+        let capacities = (b.nodes.capacity(), b.unique.capacity(), b.memo.capacity());
+        b.overflow = true;
+        b.clear();
+        assert_eq!(capacities, (b.nodes.capacity(), b.unique.capacity(), b.memo.capacity()));
+        assert!(!b.overflow);
+        assert!(b.atoms.is_empty() && b.born.is_empty() && b.ids.is_empty());
+        assert_eq!(b.nodes.len(), 2);
+        assert!(b.unique.iter().all(|&s| s == 0) && b.memo.iter().all(|e| e[0] == u32::MAX));
+        // (again from nothing, in tables already grown)
+        same_as_reference(&mut b, 0xE703_7ED1_A0B4_28DB, 9, 4_000, usize::MAX);
+        unique_holds_every_node(&mut b);
+        let mut fresh = Bools::new();
+        same_as_reference(&mut fresh, 0xE703_7ED1_A0B4_28DB, 9, 4_000, usize::MAX);
+        assert_eq!(b.nodes, fresh.nodes);
+    }
+
 
 }
