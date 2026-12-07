@@ -109,6 +109,12 @@ their normal 30-frame grace period. Live descriptors, GPU-written contents,
 recorded commands and in-flight uploads retain their normal lifetimes. Empty
 native heaps are then released.
 
+Private sampled textures that need at most 256 KiB use separate 8 MiB heaps.
+Larger sampled textures use 32 MiB heaps and render targets use 64 MiB heaps.
+Separating small allocations lets large-texture heaps empty after streaming
+bursts even when small textures remain live. Sizes and alignment come from
+Metal, and memory statistics include both sampled-texture pools.
+
 The `metal memory pressure` log appears on pressure changes and every five
 seconds while memory is low. `MACBOX_METAL_MEMORY_STATS=1` also enables it when
 memory is plentiful. It reports native heap capacity separately from resources

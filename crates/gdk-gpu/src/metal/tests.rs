@@ -47,6 +47,49 @@ fn trimming_empty_heaps_preserves_live_buffer_contents() {
     assert_eq!(m.errors(), 0);
 }
 
+#[test]
+fn small_texture_survivors_do_not_pin_large_texture_heaps() {
+    let Some(m) = bridge("small_texture_survivors_do_not_pin_large_texture_heaps") else { return };
+    let before = m.memory_stats(true);
+    let mut large = Vec::new();
+    let mut small = Vec::new();
+    for _ in 0..96 {
+        for (width, height, output) in [(1024, 512, &mut large), (256, 128, &mut small)] {
+            output.push(m.texture(TextureArgs { kind: 2, format: 70, width, height, usage: 1, storage: 2, ..Default::default() }).expect("private texture"));
+        }
+    }
+    let bytes = 256 * 128 * 4;
+    let buffer = m.new_buffer(bytes).expect("transfer buffer");
+    // SAFETY: this live shared allocation has no GPU users yet.
+    unsafe { std::ptr::write_bytes(buffer.cpu as *mut u8, 0x5a, bytes) };
+    let mut stream = Stream::default();
+    stream.upload(buffer.handle, 0, 1024, bytes as u64, small[0].handle, 0, 0, [0; 3], [256, 128, 1]);
+    let serial = m.submit(&mut stream).expect("upload");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    let during = m.memory_stats(true);
+    for texture in large {
+        m.release(texture.handle);
+    }
+    let after = m.memory_stats(true);
+    assert!(during.texture_used >= after.texture_used + (192 << 20), "{during:?} -> {after:?}");
+    assert!(after.texture_capacity <= before.texture_capacity + (16 << 20), "small survivors pinned large heaps: {before:?} -> {after:?}");
+    // Read a survivor after empty-heap trimming, proving its contents remain.
+    // SAFETY: the previous transfer has completed and the next has not started.
+    unsafe { std::ptr::write_bytes(buffer.cpu as *mut u8, 0, bytes) };
+    let mut stream = Stream::default();
+    stream.download(small[0].handle, 0, 0, [0; 3], [256, 128, 1], buffer.handle, 0, 1024, bytes as u64);
+    let serial = m.submit(&mut stream).expect("download");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    // SAFETY: the GPU writer finished and the shared allocation is still live.
+    assert!(unsafe { std::slice::from_raw_parts(buffer.cpu as *const u8, bytes) }.iter().all(|&b| b == 0x5a));
+    for texture in small {
+        m.release(texture.handle);
+    }
+    m.release(buffer.handle);
+    assert_eq!(m.memory_stats(true).texture_used, before.texture_used);
+    assert_eq!(m.errors(), 0);
+}
+
 /// Committed memory of our own, 64 KiB aligned as title memory is.
 struct Memory {
     at: *mut u8,
