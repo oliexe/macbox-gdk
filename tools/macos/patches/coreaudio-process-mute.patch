@@ -1,0 +1,42 @@
+winecoreaudio: mute this process's render samples when requested.
+
+MACBOX_AUDIO_MUTE=1 replaces rendered samples with format-correct silence
+while preserving buffer consumption, audio clocks and event delivery. It
+does not change the output device's volume or other processes' playback.
+The setting is read when each stream is created; capture streams are unchanged.
+
+Authored for MacBox. Like Wine, this patch is under LGPL 2.1 or later.
+Applied by tools/macos/build-crossover-wine.sh.
+
+--- a/dlls/winecoreaudio.drv/coreaudio.c
++++ b/dlls/winecoreaudio.drv/coreaudio.c
+@@ -93,6 +93,7 @@
+     HANDLE event;
+ 
+     BOOL playing, please_quit;
++    BOOL mute_render;
+     REFERENCE_TIME period;
+     UINT32 period_frames;
+     UINT32 bufsize_frames, resamp_bufsize_frames;
+@@ -422,6 +423,11 @@
+ 
+     if(nframes > to_copy_frames)
+         silence_buffer(stream, ((BYTE *)data->mBuffers[0].mData) + to_copy_bytes, nframes - to_copy_frames);
++
++    /* Keep consuming queued frames and advancing the playback clock while
++     * muting this process's samples, without changing device volume. */
++    if(stream->mute_render)
++        silence_buffer(stream, data->mBuffers[0].mData, nframes);
+ 
+     os_unfair_lock_unlock(&stream->lock);
+ 
+@@ -788,6 +794,9 @@
+     stream->period_frames = muldiv(params->period, stream->fmt->nSamplesPerSec, 10000000);
+     stream->dev_id = dev_id_from_device(params->device);
+     stream->flow = params->flow;
++    const char *mute = getenv("MACBOX_AUDIO_MUTE");
++    stream->mute_render = stream->flow == eRender && mute && strcmp(mute, "0") != 0;
++    if(stream->mute_render) fprintf(stderr, "macbox_coreaudio: process output muted\n");
+     stream->flags = params->flags;
+     stream->share = params->share;
+ 
