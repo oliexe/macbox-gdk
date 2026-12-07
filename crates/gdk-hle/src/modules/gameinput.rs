@@ -25,10 +25,13 @@ use crate::{HleExport, HleModule};
 // macOS port: input switches of our own (`MACBOX_INPUT_*`), off by default.
 #[path = "gameinput_mac.rs"]
 mod mac;
+#[cfg(any(windows, test))]
+#[path = "gameinput_script.rs"]
+mod script;
 /// A `MACBOX_KEYS` key: a letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`,
 /// `Up`, `Down`, `Left`, `Right` (the stand-in pad's table maps them to
 /// buttons).
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn virtual_key(name: &str) -> Option<u8> {
     Some(match name.trim() {
         "Enter" => 0x0D,
@@ -1419,33 +1422,18 @@ mod host {
     /// In every build, so that unattended runs can get past the title's
     /// prompts; unset, it holds nothing.
     fn scripted() -> Vec<u8> {
-        type Script = (Instant, Vec<(Duration, u8, Duration)>);
-        static SCRIPT: LazyLock<Script> = LazyLock::new(|| {
+        static SCRIPT: LazyLock<(Instant, super::script::Keys)> = LazyLock::new(|| {
             let list = std::env::var("MACBOX_KEYS").unwrap_or_default();
-            let keys = list.split(',').filter_map(|entry| {
-                let (at, key) = entry.split_once(':')?;
-                let (key, held) = match key.split_once(':') {
-                    Some((key, held)) => (
-                        key,
-                        Duration::try_from_secs_f64(held.trim().parse().ok()?).ok()?,
-                    ),
-                    None => (key, Duration::from_millis(200)),
-                };
-                let vk = super::virtual_key(key)?;
-                Some((
-                    Duration::try_from_secs_f64(at.trim().parse().ok()?).ok()?,
-                    vk,
-                    held,
-                ))
-            });
-            (Instant::now(), keys.collect())
+            (Instant::now(), super::script::Keys::parse(&list))
         });
         let (start, keys) = &*SCRIPT;
-        let now = start.elapsed();
-        keys.iter()
-            .filter(|&&(at, _, held)| (at..at + held).contains(&now))
-            .map(|&(_, vk, _)| vk)
-            .collect()
+        #[allow(unused_mut)]
+        let mut down = keys.down(start.elapsed());
+        #[cfg(feature = "diagnostics")]
+        down.extend(super::script::live_keys());
+        down.sort_unstable();
+        down.dedup();
+        down
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
